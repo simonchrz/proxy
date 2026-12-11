@@ -1,0 +1,49 @@
+From 6d09b3dfce8bca2f5d5f0611b48bb99d0629a5f7 Mon Sep 17 00:00:00 2001
+From: Simon Chrzanowski <simonchrz@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 14:09:42 +0000
+Subject: [PATCH] Mount named repositories with the protocol handlers
+
+The root router and each cooldown profile mounted their named
+repositories right after the protocol handlers, so do it in
+mountProtocolHandlersAt. This also keeps serve under the maintidx
+limit once it is merged with main.
+---
+ internal/server/cooldown_profiles.go | 1 -
+ internal/server/server.go            | 2 +-
+ 2 files changed, 1 insertion(+), 2 deletions(-)
+
+diff --git a/internal/server/cooldown_profiles.go b/internal/server/cooldown_profiles.go
+index 7ace606..088504f 100644
+--- a/internal/server/cooldown_profiles.go
++++ b/internal/server/cooldown_profiles.go
+@@ -22,7 +22,6 @@ func (s *Server) mountCooldownProfiles(r chi.Router, proxy *handler.Proxy) error
+ 		profileProxy := proxy.WithCooldown(policy, cfg.Shortest(), cfg.Longest)
+ 		profileURL := strings.TrimRight(s.cfg.BaseURL, "/") + prefix
+ 		s.mountProtocolHandlersAt(profile, profileProxy, profileURL)
+-		s.mountRepositories(profile, profileProxy, profileURL)
+ 		r.Mount(prefix, http.StripPrefix(prefix, profile))
+ 	}
+ 	return nil
+diff --git a/internal/server/server.go b/internal/server/server.go
+index 439c65e..811f807 100644
+--- a/internal/server/server.go
++++ b/internal/server/server.go
+@@ -362,7 +362,6 @@ func (s *Server) serve(listener net.Listener) error {
+ 
+ 	// Mount protocol handlers
+ 	gitHandler := s.mountProtocolHandlers(r, proxy)
+-	s.mountRepositories(r, proxy, s.cfg.BaseURL)
+ 	if err := s.mountCooldownProfiles(r, proxy); err != nil {
+ 		return err
+ 	}
+@@ -510,6 +509,7 @@ func (s *Server) mountProtocolHandlersAt(r chi.Router, proxy *handler.Proxy, bas
+ 		git = handler.NewGitHandler(proxy, s.git, s.cfg.Upstream).WithBaseURL(baseURL)
+ 	}
+ 	protocol.Mount(r, proxy, s.cfg, baseURL, git)
++	s.mountRepositories(r, proxy, baseURL)
+ 	return git
+ }
+ 
+-- 
+2.43.0
+
