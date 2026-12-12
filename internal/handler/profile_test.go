@@ -38,6 +38,7 @@ func TestWithCooldownCopiesProxyFields(t *testing.T) {
 	p.DirectServe = true
 	p.DirectServeTTL = time.Minute
 	p.RateLimits = registryclient.NewRateLimitGate(http.DefaultTransport)
+	p.HexSigning = &HexSigning{}
 	p.HostedNPMScopes = []string{"@example"}
 	p.HostedComposerVendors = []string{"example"}
 	p.StreamArtifacts = true
