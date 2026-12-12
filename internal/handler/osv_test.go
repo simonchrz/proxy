@@ -351,3 +351,44 @@ func TestOSV_InvalidIDsNeverReachUpstream(t *testing.T) {
 		t.Errorf("upstream requests = %d, want 0", n)
 	}
 }
+
+// A stored answer covers for OSV being unreachable, not for OSV refusing
+// the same request now.
+func TestOSV_RefusalNotHiddenByStoredAnswer(t *testing.T) {
+	osv := newFakeOSV(t)
+	h := newOSVTestHandler(t, osv.server.URL+"/v1", true, time.Nanosecond)
+
+	serveOSV(h, http.MethodPost, "/query", testOSVQuery)
+	serveOSV(h, http.MethodGet, "/vulns/GHSA-35jh-r3h4-6jhm", "")
+	time.Sleep(time.Millisecond)
+
+	osv.setStatus(http.StatusBadRequest)
+	osv.mu.Lock()
+	delete(osv.entries, "/v1/vulns/GHSA-35jh-r3h4-6jhm")
+	osv.mu.Unlock()
+
+	if w := serveOSV(h, http.MethodPost, "/query", testOSVQuery); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "Invalid query") {
+		t.Errorf("query: status = %d, body = %q, want upstream's 400", w.Code, w.Body.String())
+	}
+	if w := serveOSV(h, http.MethodGet, "/vulns/GHSA-35jh-r3h4-6jhm", ""); w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), "Bug not found") {
+		t.Errorf("entry: status = %d, body = %q, want upstream's 404", w.Code, w.Body.String())
+	}
+}
+
+// OSV's 429 reaches the client as it would without the cache, unless a
+// stored answer can be served instead.
+func TestOSV_RateLimitedQuery(t *testing.T) {
+	osv := newFakeOSV(t)
+	h := newOSVTestHandler(t, osv.server.URL+"/v1", true, time.Nanosecond)
+	serveOSV(h, http.MethodPost, "/query", testOSVQuery)
+	time.Sleep(time.Millisecond)
+
+	osv.setStatus(http.StatusTooManyRequests)
+	if w := serveOSV(h, http.MethodPost, "/query", testOSVOther); w.Code != http.StatusTooManyRequests || !strings.Contains(w.Body.String(), "Invalid query") {
+		t.Errorf("uncached query: status = %d, body = %q, want upstream's 429", w.Code, w.Body.String())
+	}
+	w := serveOSV(h, http.MethodPost, "/query", testOSVQuery)
+	if w.Code != http.StatusOK || w.Body.String() != testOSVAnswer || w.Header().Get("Warning") == "" {
+		t.Errorf("cached query: status = %d, body = %q, warning %q, want the stored answer marked stale", w.Code, w.Body.String(), w.Header().Get("Warning"))
+	}
+}

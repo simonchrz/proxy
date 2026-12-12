@@ -954,14 +954,16 @@ request body, compacted first so that whitespace doesn't matter; the same
 query sent to `query` and `querybatch` is stored twice. Entries from
 `/vulns/{id}` follow `metadata_ttl` too, as OSV updates an entry when its
 `modified` date changes. An answer that is not a JSON object is refused and
-not stored. When the API cannot be reached, stored answers are served however
-old, with a `Warning` header. Without `cache_metadata` the requests are
-forwarded and nothing is stored.
+not stored. When the API cannot be reached or answers 429, stored answers are
+served however old, with a `Warning` header. Without `cache_metadata` the
+requests are forwarded and nothing is stored.
 
 A query must be a JSON object of at most 1 MiB; IDs may contain letters,
 digits, `-`, `_`, `.` and `:`. Anything else gets 400 or 404 without reaching
 the API. OSV's own refusals, such as 400 for a query it doesn't accept or 404
-for an unknown ID, are passed on with its status and body.
+for an unknown ID, are passed on with its status and body, also when an
+answer to the same request is stored. A 429 for a query without a stored
+answer is passed on the same way.
 
 ### Debian archives
 

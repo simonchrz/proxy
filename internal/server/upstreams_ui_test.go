@@ -280,3 +280,23 @@ func section(t *testing.T, body, marker string) string {
 	}
 	return rest
 }
+
+// An empty upstream.osv serves api.osv.dev, so the page lists it.
+func TestUpstreamEcosystemsListsDefaultOSV(t *testing.T) {
+	u := config.Default().Upstream
+	u.OSV = ""
+	var paths []string
+	for _, e := range upstreamEcosystems("http://proxy.test", &u) {
+		if e.Key == "osv" {
+			for _, row := range e.Upstreams {
+				paths = append(paths, row.Path)
+			}
+		}
+	}
+	if want := "http://proxy.test/osv/v1/"; len(paths) != 1 || paths[0] != want {
+		t.Errorf("osv paths %q, want [%q]", paths, want)
+	}
+	if hosts := upstreamHosts(&u); !slices.Contains(hosts, "api.osv.dev") {
+		t.Errorf("hosts %q don't include api.osv.dev", hosts)
+	}
+}

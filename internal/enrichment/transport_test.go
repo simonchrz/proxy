@@ -7,7 +7,9 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestWithOSVQueriesHandlerInProcess(t *testing.T) {
@@ -45,7 +47,7 @@ func TestWithOSVPassesOnStatus(t *testing.T) {
 }
 
 func TestHandlerTransport(t *testing.T) {
-	transport := handlerTransport{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	transport := handlerTransport{handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Before", "1")
 		w.WriteHeader(http.StatusTeapot)
 		w.Header().Set("X-After", "1")
@@ -72,7 +74,7 @@ func TestHandlerTransport(t *testing.T) {
 }
 
 func TestHandlerTransportAbortedResponse(t *testing.T) {
-	transport := handlerTransport{http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	transport := handlerTransport{handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, "partial")
 		panic(http.ErrAbortHandler)
 	})}
@@ -83,4 +85,80 @@ func TestHandlerTransportAbortedResponse(t *testing.T) {
 	if _, err := transport.RoundTrip(req); !errors.Is(err, errHandlerAborted) {
 		t.Errorf("err = %v, want errHandlerAborted", err)
 	}
+}
+
+// A lookup in the handler may go on after the request ends, to store what it
+// fetched. The caller's deadline still ends the request.
+func TestHandlerTransportReturnsWhenRequestEnds(t *testing.T) {
+	release := make(chan struct{})
+	finished := make(chan struct{})
+	transport := handlerTransport{handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		defer close(finished)
+		<-release
+		_, _ = io.WriteString(w, "late")
+	})}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://in-process/query", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	resp, err := transport.RoundTrip(req)
+	if !errors.Is(err, context.DeadlineExceeded) || resp != nil {
+		t.Errorf("RoundTrip = %v, %v, want context.DeadlineExceeded", resp, err)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Errorf("RoundTrip returned after %v, want at the deadline", elapsed)
+	}
+	close(release)
+	<-finished
+}
+
+// A panic after the request ended has no caller to reach. It is logged
+// rather than lost or taken out on the process.
+func TestHandlerTransportLogsPanicAfterRequestEnds(t *testing.T) {
+	var logs syncBuffer
+	release := make(chan struct{})
+	transport := handlerTransport{
+		handler: http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			<-release
+			panic("broken handler")
+		}),
+		logger: slog.New(slog.NewTextHandler(&logs, nil)),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://in-process/vulns/X", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	if _, err := transport.RoundTrip(req); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	close(release)
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(logs.String(), "broken handler") {
+		if time.Now().After(deadline) {
+			t.Fatalf("panic not logged; log = %q", logs.String())
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf strings.Builder
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
