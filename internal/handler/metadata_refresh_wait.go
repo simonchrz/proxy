@@ -93,12 +93,6 @@ func (p *Proxy) awaitRefresh(ctx context.Context, b *backgroundRefresh) (metadat
 	}
 }
 
-// WaitForMetadataRefreshes returns once the background refreshes that are
-// running have finished.
-func (p *Proxy) WaitForMetadataRefreshes() {
-	p.sharedProxy().refreshes.Wait()
-}
-
 // goDetached runs fn on a goroutine that may outlive the request that
 // started it, such as storing an artifact after its client has the last
 // byte. WaitForDetached waits for it.

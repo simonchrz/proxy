@@ -45,9 +45,7 @@ func TestMetadataNotModifiedKeepsStoredDocument(t *testing.T) {
 		t.Fatalf("cache row after first fetch: %v, %v", stored, err)
 	}
 
-	// Dated back past the TTL before each request rather than relying on a
-	// TTL of a nanosecond, which the coarse clock on Windows can leave
-	// unexpired between two requests.
+	// Dated back past the TTL before each request, so each one revalidates.
 	aged := time.Now().Add(-time.Hour).UTC().Truncate(time.Second)
 	for range 2 {
 		if _, err := db.Exec(db.Rebind("UPDATE metadata_cache SET fetched_at = ? WHERE ecosystem = ? AND name = ?"), aged, "test", "pkg"); err != nil {
