@@ -227,15 +227,16 @@ func New(entries []Entry) (*Policy, error) {
 // NewExemptions is New for cooldown.exempt: the same entries and matching,
 // naming the setting in its errors. Policy's methods then report the
 // versions cooldown lets through rather than the ones the proxy denies.
-// A conda channel is rejected too: cooldown applies to a conda package in
-// every channel alike, and so does an exemption.
+// Only exact versions are accepted, without a VERS range. A conda channel is
+// rejected too, as a qualifier or as the namespace: cooldown applies to a
+// conda package in every channel alike, and so does an exemption.
 func NewExemptions(entries []Entry) (*Policy, error) {
 	return newList("cooldown exemption", entries, false)
 }
 
-// newList is New, with list naming the setting in errors. condaChannel
-// allows a conda entry to name a channel.
-func newList(list string, entries []Entry, condaChannel bool) (*Policy, error) {
+// newList is New, with list naming the setting in errors. Without denylist
+// it accepts only the entries NewExemptions does.
+func newList(list string, entries []Entry, denylist bool) (*Policy, error) {
 	if len(entries) == 0 {
 		return nil, nil
 	}
@@ -251,13 +252,16 @@ func newList(list string, entries []Entry, condaChannel bool) (*Policy, error) {
 		if err != nil {
 			return nil, fmt.Errorf("invalid %s package %q: %w", list, value, err)
 		}
+		if entry.Vers != "" && !denylist {
+			return nil, fmt.Errorf("invalid %s %q: expected an exact versioned PURL; vers ranges are not supported", list, value)
+		}
 		if entry.Vers != "" {
 			if err := addRange(ranges, pkg, entry.Vers, reason, i); err != nil {
 				return nil, fmt.Errorf("invalid denylist range %q for %q: %w", entry.Vers, value, err)
 			}
 			continue
 		}
-		if pkg.Version == "" || !allowedQualifiers(pkg, condaChannel) || pkg.Subpath != "" ||
+		if pkg.Version == "" || !allowedQualifiers(pkg, denylist) || pkg.Subpath != "" ||
 			strings.ContainsAny(pkg.Namespace+pkg.Name+pkg.Version, "*?[]<>=| \t\r\n") {
 			return nil, fmt.Errorf("invalid %s package %q: expected an exact versioned PURL without qualifiers or subpath", list, value)
 		}
@@ -265,6 +269,11 @@ func newList(list string, entries []Entry, condaChannel bool) (*Policy, error) {
 			return nil, fmt.Errorf("invalid %s package %q: %s", list, value, reason)
 		}
 		id := identify(pkg)
+		if id.channel != "" && !denylist {
+			// pkg:conda/conda-forge/numpy@1.26.0 names the channel as its
+			// namespace, which identify moves to the channel.
+			return nil, fmt.Errorf("invalid %s package %q: cooldown applies to a conda package in every channel, so an exemption can't name one", list, value)
+		}
 		key := id.policyKey()
 		add(denied, key, id.version, reason)
 		// Debian and RPM filenames leave the epoch out, so an entry with
@@ -590,8 +599,13 @@ func identify(pkg *purl.PURL) identity {
 	}
 	key := purl.New(c.Type, namespace, c.Name, "", nil).String()
 	version := c.Version
-	if c.Type == "pypi" {
+	switch c.Type {
+	case "pypi":
 		version = pypi.CanonicalVersion(version)
+	case "nuget":
+		// NuGet ignores build metadata: a package can't have two versions
+		// that differ only in it, and downloads leave it out.
+		version, _, _ = strings.Cut(version, "+")
 	}
 	return identity{typ: c.Type, key: packageurl.PolicyPackageKey(key), channel: channel, version: version}
 }

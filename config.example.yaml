@@ -562,8 +562,8 @@ cooldown:
   #   "pkg:npm/@example/*": "0"
 
   # Exact versions cooldown lets through whatever their age, such as a
-  # release that fixes a vulnerability. Same entries as the denylist; applies
-  # to every profile. Send SIGHUP to reload.
+  # release that fixes a vulnerability. Same entries as the denylist, without
+  # `vers` ranges; applies to every profile. Send SIGHUP to reload.
   # exempt:
   #   - "pkg:npm/lodash@4.17.22"
   #   - purl: "pkg:pypi/requests@2.32.4"

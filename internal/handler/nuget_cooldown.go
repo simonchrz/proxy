@@ -218,7 +218,7 @@ func nugetVersionKey(version string) string {
 }
 
 func (h *NuGetHandler) nugetDownloadAllowed(ctx context.Context, id, version string) (bool, error) {
-	if !h.nugetCooldownApplies(id) {
+	if !h.nugetCooldownApplies(id) || h.proxy.cooldownExempt("nuget", strings.ToLower(id), nugetVersionKey(version)) {
 		return true, nil
 	}
 	suffix := url.PathEscape(strings.ToLower(id)) + "/" + url.PathEscape(nugetVersionKey(version)) + ".json"
