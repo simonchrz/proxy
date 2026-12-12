@@ -3,6 +3,7 @@ package handler
 import (
 	"bytes"
 	"context"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"io"
@@ -481,7 +482,7 @@ func (h *NPMHandler) packumentStreamValidator() func(io.Reader) error {
 	return func(r io.Reader) error {
 		entry, err := npm.LookupVersion(r, "")
 		if err != nil {
-			return err
+			return malformedPackument(err)
 		}
 		if entry.Abbreviated {
 			return errAbbreviatedPackument
@@ -599,10 +600,24 @@ func (h *NPMHandler) packumentValidator() func([]byte) error {
 // serve, is let through as before, and so is anything that is not a JSON
 // object, leaving it to the usual handling.
 func requireFullPackument(body []byte) error {
-	if npm.Abbreviated(body) {
-		return errAbbreviatedPackument
+	if !npm.Abbreviated(body) {
+		return nil
 	}
-	return nil
+	// Abbreviated reads the member names alone.
+	if !jsonscan.Valid(body) {
+		return fmt.Errorf("%w: %w", errMalformedMetadata, jsonscan.ErrMalformed)
+	}
+	return errAbbreviatedPackument
+}
+
+// malformedPackument marks a syntax error from reading a stored packument
+// with errMalformedMetadata. Failures to read the bytes are left as they are.
+func malformedPackument(err error) error {
+	var syntax *jsontext.SyntacticError
+	if errors.As(err, &syntax) || errors.Is(err, npm.ErrTrailingData) {
+		return fmt.Errorf("%w: %w", errMalformedMetadata, err)
+	}
+	return err
 }
 
 // handleFilteredNPMVersionMetadata serves /pkg/<version> and /pkg/<tag> from the
@@ -975,7 +990,7 @@ func (h *NPMHandler) readVersionData(ctx context.Context, packumentURL, cacheKey
 	entry, _ := jsonscan.Lookup(res.body, "versions", version)
 	published, _, err := jsonscan.LookupString(res.body, "time", version)
 	if err != nil {
-		return npmVersionData{}, false, fmt.Errorf("parsing npm metadata: %w", err)
+		return npmVersionData{}, false, fmt.Errorf("parsing npm metadata: %w: %w", errMalformedMetadata, err)
 	}
 	return npmVersionData{entry: entry, published: published}, res.fromCache || res.stale, nil
 }

@@ -240,6 +240,10 @@ func expectDelim(dec *jsontext.Decoder, want jsontext.Kind) error {
 	return nil
 }
 
+// ErrTrailingData is returned for a document with another value after its
+// top-level object.
+var ErrTrailingData = errors.New("unexpected data after the top-level object")
+
 // expectEnd checks nothing follows the top-level object.
 func expectEnd(dec *jsontext.Decoder) error {
 	_, err := dec.ReadToken()
@@ -247,7 +251,7 @@ func expectEnd(dec *jsontext.Decoder) error {
 	case io.EOF:
 		return nil
 	case nil:
-		return errors.New("unexpected data after the top-level object")
+		return ErrTrailingData
 	}
 	return err
 }
