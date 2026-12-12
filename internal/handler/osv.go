@@ -40,7 +40,13 @@ type OSVHandler struct {
 // NewOSVHandler creates a handler for the OSV API at upstreamURL. An empty
 // URL means the default, api.osv.dev.
 func NewOSVHandler(proxy *Proxy, upstreamURL string) *OSVHandler {
-	return &OSVHandler{proxy: proxy, upstreamURL: configuredUpstreamURL(upstreamURL, defaultOSVURL)}
+	return &OSVHandler{proxy: proxy, upstreamURL: OSVUpstreamURL(upstreamURL)}
+}
+
+// OSVUpstreamURL returns the OSV API the handler asks when upstream.osv is
+// set to configured: the default for an empty setting.
+func OSVUpstreamURL(configured string) string {
+	return configuredUpstreamURL(configured, defaultOSVURL)
 }
 
 // Routes returns the API's routes, relative to the API's base URL (/osv/v1
@@ -120,6 +126,9 @@ func (h *OSVHandler) lookupQuery(ctx context.Context, cacheKey, upstreamURL stri
 		if err == nil {
 			err = osvResponseCheck(meta.body)
 		}
+		if osvRefusal(err) {
+			return metadataResult{err: err}
+		}
 		if err != nil {
 			return p.staleMetadata(fetchCtx, osvEcosystem, cacheKey, osvResponseCheck, entry, err)
 		}
@@ -140,6 +149,12 @@ func (h *OSVHandler) postQuery(ctx context.Context, upstreamURL string, query []
 		return nil, fmt.Errorf("querying OSV: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode == http.StatusTooManyRequests {
+		// Kept with its body, unlike for other metadata, so that without a
+		// stored answer the client gets OSV's 429 as a direct query would.
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, upstreamStatusBodyLimit))
+		return nil, &fetch.StatusError{Code: resp.StatusCode, Body: string(body), ContentType: resp.Header.Get(headerContentType)}
+	}
 	if err := upstreamMetadataStatus(resp); err != nil {
 		return nil, err
 	}
@@ -210,6 +225,9 @@ func (h *OSVHandler) handleVuln(w http.ResponseWriter, r *http.Request) {
 	}
 	cacheKey := hashedCacheKey(h.upstreamURL, "vulns", id)
 	res := p.lookupMetadata(r.Context(), osvEcosystem, cacheKey, upstreamURL, contentTypeJSON, "", osvResponseCheck)
+	if res.stale && osvRefusal(res.upstreamErr) {
+		res = metadataResult{err: res.upstreamErr}
+	}
 	if res.err != nil {
 		h.writeError(w, res.err)
 		return
@@ -241,6 +259,18 @@ func osvResponseCheck(body []byte) error {
 		return errors.New("OSV response is not a JSON object")
 	}
 	return nil
+}
+
+// osvRefusal reports whether err is OSV refusing the request itself, which an
+// answer stored for the same request must not hide: 404 for an ID, or another
+// 4xx than 429, which only asks to come back later.
+func osvRefusal(err error) bool {
+	if errors.Is(err, ErrUpstreamNotFound) {
+		return true
+	}
+	var statusErr *fetch.StatusError
+	return errors.As(err, &statusErr) && statusErr.Code >= http.StatusBadRequest &&
+		statusErr.Code < http.StatusInternalServerError && statusErr.Code != http.StatusTooManyRequests
 }
 
 // writeError answers a failed lookup. A refusal of the request itself, such

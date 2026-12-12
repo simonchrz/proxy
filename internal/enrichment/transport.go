@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
+	"runtime/debug"
 )
 
 // errHandlerAborted is returned for a request whose handler aborted the
@@ -16,28 +18,56 @@ var errHandlerAborted = errors.New("handler aborted the response")
 // response is buffered whole before it is returned.
 type handlerTransport struct {
 	handler http.Handler
+	logger  *slog.Logger
 }
 
-func (t handlerTransport) RoundTrip(req *http.Request) (resp *http.Response, err error) {
-	if req.Body != nil {
-		defer func() { _ = req.Body.Close() }()
-	}
+// RoundTrip runs the handler for req and returns its response. It returns
+// when req's context ends, as a client of a remote server would, without
+// waiting for the handler: a lookup there may go on detached from the
+// request to store what it fetched, bounded only by the proxy's own HTTP
+// timeout.
+func (t handlerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	in := req.Clone(req.Context())
 	if in.Body == nil {
 		in.Body = http.NoBody
 	}
 	in.RequestURI = in.URL.RequestURI()
 	w := &responseBuffer{header: make(http.Header)}
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			if recovered != http.ErrAbortHandler { //nolint:errorlint // sentinel compared as net/http does
-				panic(recovered)
+	// done hands over the handler's panic, nil when it returned. left is
+	// closed when RoundTrip has returned without it, so that a panic after
+	// that is logged rather than lost.
+	done := make(chan any)
+	left := make(chan struct{})
+	go func() {
+		defer func() {
+			recovered := recover()
+			select {
+			case done <- recovered:
+			case <-left:
+				if recovered != nil && recovered != http.ErrAbortHandler { //nolint:errorlint // sentinel compared as net/http does
+					t.logger.Error("in-process handler panicked after its request ended",
+						"url", req.URL.String(), "panic", recovered, "stack", string(debug.Stack()))
+				}
 			}
-			resp, err = nil, errHandlerAborted
+		}()
+		if req.Body != nil {
+			defer func() { _ = req.Body.Close() }()
 		}
+		t.handler.ServeHTTP(w, in)
 	}()
-	t.handler.ServeHTTP(w, in)
-	return w.response(req), nil
+	select {
+	case recovered := <-done:
+		if recovered == nil {
+			return w.response(req), nil
+		}
+		if recovered != http.ErrAbortHandler { //nolint:errorlint // sentinel compared as net/http does
+			panic(recovered)
+		}
+		return nil, errHandlerAborted
+	case <-req.Context().Done():
+		close(left)
+		return nil, req.Context().Err()
+	}
 }
 
 // responseBuffer is the http.ResponseWriter handlerTransport hands its

@@ -161,7 +161,7 @@ func upstreamEcosystems(baseURL string, u *config.UpstreamConfig) []UpstreamEcos
 		{"RPM", "rpm", []upstreamSetting{single("upstream.rpm", "/rpm/", u.RPM)}},
 		{"Generic", "generic", []upstreamSetting{named("upstream.generic", "/generic/{name}/", u.Generic)}},
 		{"Git", "git", []upstreamSetting{named("upstream.git", "/git/{name}/", git)}},
-		{"OSV", "osv", []upstreamSetting{single("upstream.osv", "/osv/v1/", u.OSV)}},
+		{"OSV", "osv", []upstreamSetting{single("upstream.osv", "/osv/v1/", handler.OSVUpstreamURL(u.OSV))}},
 	}
 	base := strings.TrimSuffix(baseURL, "/")
 	ecosystems := make([]UpstreamEcosystem, 0, len(groups))

@@ -26,7 +26,7 @@ type Service struct {
 
 // New creates a new enrichment service.
 func New(logger *slog.Logger, opts ...Option) *Service {
-	var o options
+	o := options{logger: logger}
 	for _, opt := range opts {
 		opt(&o)
 	}
@@ -41,7 +41,8 @@ func New(logger *slog.Logger, opts ...Option) *Service {
 type Option func(*options)
 
 type options struct {
-	vulns []shared.VulnerabilityOption
+	logger *slog.Logger
+	vulns  []shared.VulnerabilityOption
 }
 
 // inProcessOSVURL is the base URL vulnerability lookups use with WithOSV.
@@ -52,7 +53,7 @@ const inProcessOSVURL = "http://osv.in-process"
 // at its root, in process, rather than to api.osv.dev.
 func WithOSV(api http.Handler) Option {
 	return func(o *options) {
-		client := &http.Client{Transport: handlerTransport{api}, Timeout: osv.DefaultTimeout}
+		client := &http.Client{Transport: handlerTransport{handler: api, logger: o.logger}, Timeout: osv.DefaultTimeout}
 		source := osv.New(osv.WithBaseURL(inProcessOSVURL), osv.WithHTTPClient(client))
 		o.vulns = append(o.vulns, shared.WithVulnerabilitySource(source))
 	}
