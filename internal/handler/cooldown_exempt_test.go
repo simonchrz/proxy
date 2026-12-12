@@ -1,8 +1,10 @@
 package handler
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -10,6 +12,7 @@ import (
 
 	"github.com/git-pkgs/cooldown"
 	"github.com/git-pkgs/proxy/internal/denylist"
+	"github.com/git-pkgs/registries/fetch"
 )
 
 func exemptions(t *testing.T, purls ...string) *denylist.Policy {
@@ -140,4 +143,91 @@ func mustDenylist(t *testing.T, purls ...string) *denylist.Policy {
 		t.Fatal(err)
 	}
 	return policy
+}
+
+// Swift registry names have no canonical PURL. ReleaseAllowed finds their
+// exemptions under the PURL the Swift handler checks, as downloads do.
+func TestReleaseAllowedExemptSwift(t *testing.T) {
+	p := &Proxy{
+		Cooldown:       &cooldown.Config{Default: "7d"},
+		CooldownExempt: exemptions(t, "pkg:swift/apple/swift-nio@2.65.0"),
+	}
+	fresh := time.Now().Add(-time.Hour)
+	if !p.ReleaseAllowed("swift", "apple/swift-nio", "2.65.0", fresh) {
+		t.Error("exempt apple/swift-nio 2.65.0 withheld")
+	}
+	if p.ReleaseAllowed("swift", "apple/swift-nio", "2.66.0", fresh) {
+		t.Error("fresh apple/swift-nio 2.66.0 allowed")
+	}
+}
+
+// An exemption lifts cooldown only. A version the denylist names stays
+// withheld by cooldown too, also on paths that don't check the denylist,
+// such as a Helm chart download or a Swift manifest.
+func TestExemptionSkipsDenylistedVersions(t *testing.T) {
+	p := &Proxy{
+		Cooldown:       &cooldown.Config{Default: "7d"},
+		CooldownExempt: exemptions(t, "pkg:helm/demo@2.0.0", "pkg:helm/demo@2.1.0", "pkg:swift/apple/swift-nio@2.65.0"),
+		Denylist:       mustDenylist(t, "pkg:helm/demo@2.0.0", "pkg:swift/apple/swift-nio@2.65.0"),
+	}
+	if p.cooldownExempt(helmMetadataEcosystem, "demo", "2.0.0") {
+		t.Error("denylisted demo 2.0.0 exempt")
+	}
+	if !p.cooldownExempt(helmMetadataEcosystem, "demo", "2.1.0") {
+		t.Error("demo 2.1.0 not exempt")
+	}
+	if exempt := p.cooldownExemption(helmMetadataEcosystem); exempt("demo", "2.0.0") || !exempt("demo", "2.1.0") {
+		t.Error("metadata filter's exemption ignores the denylist")
+	}
+	if p.cooldownExemptPURL(swiftPolicyPURL("apple", "swift-nio", "2.65.0")) {
+		t.Error("denylisted swift-nio 2.65.0 exempt")
+	}
+	// A reload of the denylist alone takes effect.
+	p.Denylist = new(denylist.Policy)
+	if !p.cooldownExempt(helmMetadataEcosystem, "demo", "2.0.0") {
+		t.Error("demo 2.0.0 not exempt once the denylist no longer names it")
+	}
+}
+
+// An exempt NuGet download is served without reading its registration, as
+// in the other ecosystems, so it doesn't fail when upstream metadata does.
+func TestNuGetDownloadOfExemptVersion(t *testing.T) {
+	p, _, _, fetcher := setupTestProxy(t)
+	p.Cooldown = &cooldown.Config{Default: "14d"}
+	p.CooldownExempt = exemptions(t, "pkg:nuget/TestPkg@2.0.0")
+	fetcher.artifact = &fetch.Artifact{Body: io.NopCloser(strings.NewReader("package")), ContentType: "application/octet-stream"}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	}))
+	defer upstream.Close()
+	h := NewNuGetHandlerWithUpstreams(p, "http://proxy.test", upstream.URL, upstream.URL)
+	nugetGet(t, h.Routes(), "/v3-flatcontainer/testpkg/2.0.0/testpkg.2.0.0.nupkg", http.StatusOK)
+	nugetGet(t, h.Routes(), "/v3-flatcontainer/testpkg/2.0.1/testpkg.2.0.1.nupkg", http.StatusBadGateway)
+}
+
+// A reload between two revalidations of a filtered repodata.json gets the
+// client the copy filtered by the new entries, not 304 for the old one:
+// first an exemption, then a denylist entry that takes it away again.
+func TestCondaRepodataRevalidationFollowsReload(t *testing.T) {
+	_, proxy, _, routes := condaCacheSetup(t)
+	proxy.CooldownExempt = new(denylist.Policy)
+	proxy.Denylist = new(denylist.Policy)
+	assertCondaFiltered(t, getWith(t, routes, condaRepodataPath, nil))
+	etag := getWith(t, routes, condaRepodataPath, nil).Header().Get("ETag")
+	if w := getWith(t, routes, condaRepodataPath, http.Header{"If-None-Match": {etag}}); w.Code != http.StatusNotModified {
+		t.Fatalf("revalidation before the reload: status %d, want 304", w.Code)
+	}
+
+	proxy.CooldownExempt.Replace(exemptions(t, "pkg:conda/new@2.0.0"))
+	w := getWith(t, routes, condaRepodataPath, http.Header{"If-None-Match": {etag}})
+	if got := condaPackages(t, w); !slices.Contains(got, "new-2.0.0-0.tar.bz2") {
+		t.Fatalf("after the exemption: packages %v, want new-2.0.0-0.tar.bz2 included", got)
+	}
+	etag = getWith(t, routes, condaRepodataPath, nil).Header().Get("ETag")
+	if w := getWith(t, routes, condaRepodataPath, http.Header{"If-None-Match": {etag}}); w.Code != http.StatusNotModified {
+		t.Fatalf("revalidation after the exemption: status %d, want 304", w.Code)
+	}
+
+	proxy.Denylist.Replace(mustDenylist(t, "pkg:conda/new@2.0.0"))
+	assertCondaFiltered(t, getWith(t, routes, condaRepodataPath, http.Header{"If-None-Match": {etag}}))
 }

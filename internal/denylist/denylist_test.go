@@ -423,4 +423,37 @@ func TestNewExemptions(t *testing.T) {
 	if _, err := NewExemptions([]Entry{{PURL: "pkg:npm/lodash"}}); err == nil || !strings.Contains(err.Error(), "cooldown exemption") {
 		t.Errorf("unversioned: err = %v", err)
 	}
+	// The namespace names a channel as the qualifier does; the exemption
+	// would be kept under the channel and never match.
+	_, err = NewExemptions([]Entry{{PURL: "pkg:conda/conda-forge/numpy@1.26.0"}})
+	if err == nil || !strings.Contains(err.Error(), "invalid cooldown exemption package") {
+		t.Errorf("conda channel as namespace: err = %v, want an exemption error", err)
+	}
+	if _, err := NewExemptions([]Entry{{PURL: "pkg:conda/numpy@1.26.0"}}); err != nil {
+		t.Errorf("conda without a channel: %v", err)
+	}
+	// Exemptions are exact versions; ranges are the denylist's.
+	_, err = NewExemptions([]Entry{{PURL: "pkg:npm/lodash", Vers: "vers:npm/>=4.17.21|<4.18.0"}})
+	if err == nil || !strings.Contains(err.Error(), "vers ranges are not supported") {
+		t.Errorf("range: err = %v, want an exemption error", err)
+	}
+}
+
+// NuGet ignores build metadata, and downloads leave it out, so an entry
+// with it matches the version without it, and the other way round.
+func TestNuGetBuildMetadata(t *testing.T) {
+	for _, build := range []func([]Entry) (*Policy, error){New, NewExemptions} {
+		p, err := build([]Entry{{PURL: "pkg:nuget/Demo@1.0.0%2Bbuild.5"}, {PURL: "pkg:nuget/Demo@2.0.0"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, versionPURL := range []string{"pkg:nuget/demo@1.0.0", "pkg:nuget/demo@1.0.0%2Bother", "pkg:nuget/demo@2.0.0%2Bbuild"} {
+			if !p.Denied(versionPURL) {
+				t.Errorf("%s not matched", versionPURL)
+			}
+		}
+		if p.Denied("pkg:nuget/demo@1.0.1") {
+			t.Error("1.0.1 matched")
+		}
+	}
 }

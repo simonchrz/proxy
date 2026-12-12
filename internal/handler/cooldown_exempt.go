@@ -1,25 +1,26 @@
 package handler
 
-// Versions in cooldown.exempt are let through cooldown whatever their age,
-// such as a release that fixes a vulnerability. Only cooldown is lifted: the
-// denylist still applies to them. Every check that withholds a version for
-// its age asks cooldownExempt first, or is given cooldownExemption's func.
+import "github.com/git-pkgs/proxy/internal/packageurl"
 
 // cooldownExempt reports whether cooldown.exempt names a version of the
-// package. name is in the form canonicalVersionPURL takes for ecosystem, as
-// for the denylist.
+// package, so cooldown lets it through whatever its age. name is in the
+// form CooldownPackagePURL takes for ecosystem, as for cooldown.
 func (p *Proxy) cooldownExempt(ecosystem, name, version string) bool {
 	if p.CooldownExempt.Empty() || version == "" {
 		return false
 	}
-	return p.CooldownExempt.Denied(canonicalVersionPURL(ecosystem, name, version))
+	return p.cooldownExemptPURL(packageurl.WithVersionString(CooldownPackagePURL(ecosystem, name), version))
 }
 
-// cooldownExemptPURL is cooldownExempt for a versioned PURL the caller built,
-// for ecosystems whose PURLs canonicalVersionPURL doesn't make, such as
-// Swift's.
+// cooldownExemptPURL is cooldownExempt for a versioned PURL the caller
+// built. A version the denylist names is never exempt: an exemption lifts
+// cooldown only, so the version stays withheld by cooldown wherever a path
+// doesn't check the denylist itself.
 func (p *Proxy) cooldownExemptPURL(versionPURL string) bool {
-	return !p.CooldownExempt.Empty() && p.CooldownExempt.Denied(versionPURL)
+	if p.CooldownExempt.Empty() || versionPURL == "" || !p.CooldownExempt.Denied(versionPURL) {
+		return false
+	}
+	return p.Denylist.Empty() || !p.Denylist.Denied(versionPURL)
 }
 
 // cooldownExemption returns cooldownExempt for ecosystem, or nil when
