@@ -1,0 +1,1 @@
+Three more slices of step 3 are up: #977 (artifact lookup), #978 (304 confirmation of cached metadata) and #979 (OCI image records). They are independent of each other and can be reviewed and merged in any order. What's left after them is the cached-metadata load path and swapping `*database.DB` in `Proxy` for an interface; I'll hold those until these have been through review.
