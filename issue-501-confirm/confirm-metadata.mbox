@@ -1,0 +1,361 @@
+From 910a9b65886ac4dac84d3595e475d86a86bcfc4e Mon Sep 17 00:00:00 2001
+From: Simon Chrzanowski <simonch@gmx.de>
+Date: Tue, 15 Dec 2026 16:45:58 +0000
+Subject: [PATCH] Confirm cached metadata in one statement
+
+When upstream answered 304 for a cached document, the handler moved the
+row's fetched_at on with RefreshMetadataCache, recorded a missing
+upstream URL with SetMetadataUpstreamURL, marked the document served
+with RecordMetadataHit and read the row again: four round trips, with
+the rule that only the row still recording the confirmed digest is
+touched spread across the callers.
+
+ConfirmMetadataCache does all of it in one UPDATE ... RETURNING and
+returns the row as it then is, or nil when a concurrent fetch has
+replaced the document. RefreshMetadataCache and SetMetadataUpstreamURL
+are removed.
+
+Part of step 3 of #501.
+---
+ internal/database/metadata_cache_test.go | 100 +++++++++++++++--------
+ internal/database/queries.go             |  58 +++++++------
+ internal/handler/handler.go              |  17 +---
+ internal/handler/metadata_relay_test.go  |   2 +-
+ internal/handler/metadata_stored.go      |   8 +-
+ internal/handler/npm_tarball_test.go     |   4 +-
+ internal/handler/pypi_root.go            |  18 +++-
+ 7 files changed, 123 insertions(+), 84 deletions(-)
+
+diff --git a/internal/database/metadata_cache_test.go b/internal/database/metadata_cache_test.go
+index ee16c25..849b9d3 100644
+--- a/internal/database/metadata_cache_test.go
++++ b/internal/database/metadata_cache_test.go
+@@ -404,51 +404,83 @@ func TestMetadataCacheTimesOffUTC(t *testing.T) {
+ 	})
+ }
+ 
+-// TestRefreshMetadataCache checks that a refresh moves only fetched_at on, and
+-// only while the row still records the digest it was asked for.
+-func TestRefreshMetadataCache(t *testing.T) {
+-	db := setupMetadataCacheDB(t)
+-	fetched := time.Now().Add(-time.Hour).UTC().Truncate(time.Second)
+-	entry := &MetadataCacheEntry{
++// confirmTestEntry stores the row the TestConfirmMetadataCache tests
++// confirm, fetched an hour ago, and returns it as read back.
++func confirmTestEntry(t *testing.T, db *DB) *MetadataCacheEntry {
++	t.Helper()
++	if err := db.UpsertMetadataCache(&MetadataCacheEntry{
+ 		Ecosystem:     testEcosystemNPM,
+ 		Name:          "lodash",
+ 		StoragePath:   "_metadata/npm/lodash/metadata",
+ 		ETag:          sql.NullString{String: `"abc123"`, Valid: true},
+ 		ContentDigest: sql.NullString{String: "sha256:aaaa", Valid: true},
+ 		Size:          sql.NullInt64{Int64: 1024, Valid: true},
+-		FetchedAt:     sql.NullTime{Time: fetched, Valid: true},
+-	}
+-	if err := db.UpsertMetadataCache(entry); err != nil {
++		FetchedAt:     sql.NullTime{Time: time.Now().Add(-time.Hour).UTC().Truncate(time.Second), Valid: true},
++	}); err != nil {
+ 		t.Fatal(err)
+ 	}
+-
+-	refreshed, err := db.RefreshMetadataCache(testEcosystemNPM, "lodash", "sha256:bbbb", time.Now())
+-	if err != nil || refreshed {
+-		t.Fatalf("refresh with another digest = %v, %v, want false", refreshed, err)
+-	}
+-	if got, _ := db.GetMetadataCache(testEcosystemNPM, "lodash"); !got.FetchedAt.Time.Equal(fetched) {
+-		t.Errorf("fetched_at = %v after a refresh with another digest, want %v", got.FetchedAt.Time, fetched)
++	entry, err := db.GetMetadataCache(testEcosystemNPM, "lodash")
++	if err != nil || entry == nil {
++		t.Fatalf("GetMetadataCache = %v, %v", entry, err)
+ 	}
++	return entry
++}
+ 
+-	now := time.Now().Truncate(time.Second)
+-	refreshed, err = db.RefreshMetadataCache(testEcosystemNPM, "lodash", "sha256:aaaa", now)
+-	if err != nil || !refreshed {
+-		t.Fatalf("refresh = %v, %v, want true", refreshed, err)
+-	}
+-	got, err := db.GetMetadataCache(testEcosystemNPM, "lodash")
+-	if err != nil {
+-		t.Fatal(err)
+-	}
+-	if !got.FetchedAt.Time.Equal(now) {
+-		t.Errorf("fetched_at = %v, want %v", got.FetchedAt.Time, now)
+-	}
+-	if got.ETag.String != `"abc123"` || got.ContentDigest.String != "sha256:aaaa" || got.Size.Int64 != 1024 || got.StoragePath != entry.StoragePath {
+-		t.Errorf("refresh changed the row: %+v", got)
+-	}
++const confirmTestUpstream = "https://registry.npmjs.org/lodash"
+ 
+-	if refreshed, err := db.RefreshMetadataCache(testEcosystemNPM, "missing", "sha256:aaaa", now); err != nil || refreshed {
+-		t.Errorf("refresh of a missing row = %v, %v, want false", refreshed, err)
+-	}
++// TestConfirmMetadataCache checks that a confirmation changes a row only
++// while it still records the digest it was asked for.
++func TestConfirmMetadataCache(t *testing.T) {
++	runWithBothDatabases(t, func(t *testing.T, db *DB) {
++		before := confirmTestEntry(t, db)
++		confirmed, err := db.ConfirmMetadataCache(testEcosystemNPM, "lodash", "sha256:bbbb", confirmTestUpstream, time.Now())
++		if err != nil || confirmed != nil {
++			t.Fatalf("confirm with another digest = %+v, %v, want nil", confirmed, err)
++		}
++		if got, _ := db.GetMetadataCache(testEcosystemNPM, "lodash"); *got != *before {
++			t.Errorf("row after a confirmation with another digest = %+v, want %+v", got, before)
++		}
++		confirmed, err = db.ConfirmMetadataCache(testEcosystemNPM, "missing", "sha256:aaaa", confirmTestUpstream, time.Now())
++		if err != nil || confirmed != nil {
++			t.Errorf("confirm of a missing row = %+v, %v, want nil", confirmed, err)
++		}
++	})
++}
++
++// TestConfirmMetadataCacheRecords checks that a confirmation moves fetched_at
++// on, records a missing upstream URL and the access, leaves the document as
++// it is, and returns the row as it then reads.
++func TestConfirmMetadataCacheRecords(t *testing.T) {
++	runWithBothDatabases(t, func(t *testing.T, db *DB) {
++		before := confirmTestEntry(t, db)
++		now := time.Now().Truncate(time.Second)
++		confirmed, err := db.ConfirmMetadataCache(testEcosystemNPM, "lodash", "sha256:aaaa", confirmTestUpstream, now)
++		if err != nil || confirmed == nil {
++			t.Fatalf("confirm = %+v, %v, want the row", confirmed, err)
++		}
++		got, err := db.GetMetadataCache(testEcosystemNPM, "lodash")
++		if err != nil {
++			t.Fatal(err)
++		}
++		if *confirmed != *got {
++			t.Errorf("confirm returned %+v, but the row reads %+v", confirmed, got)
++		}
++		if !got.FetchedAt.Time.Equal(now) || got.UpstreamURL.String != confirmTestUpstream {
++			t.Errorf("fetched_at, upstream_url = %v, %q, want %v, %q", got.FetchedAt.Time, got.UpstreamURL.String, now, confirmTestUpstream)
++		}
++		if !got.LastAccessedAt.Valid || got.LastAccessedAt.Time.Before(before.LastAccessedAt.Time) {
++			t.Errorf("last_accessed_at = %v, want it moved on from %v", got.LastAccessedAt, before.LastAccessedAt)
++		}
++		if got.ETag != before.ETag || got.ContentDigest != before.ContentDigest || got.Size != before.Size || got.StoragePath != before.StoragePath {
++			t.Errorf("confirm changed the document: %+v, was %+v", got, before)
++		}
++
++		// A recorded URL is kept.
++		confirmed, err = db.ConfirmMetadataCache(testEcosystemNPM, "lodash", "sha256:aaaa", "https://mirror.example/lodash", now)
++		if err != nil || confirmed == nil || confirmed.UpstreamURL.String != confirmTestUpstream {
++			t.Errorf("confirm from elsewhere = %+v, %v, want upstream_url %q kept", confirmed, err, confirmTestUpstream)
++		}
++	})
+ }
+ 
+ // TestExpireMetadataCache checks that expiring clears fetched_at only on the
+diff --git a/internal/database/queries.go b/internal/database/queries.go
+index c7a0fb3..8a3814c 100644
+--- a/internal/database/queries.go
++++ b/internal/database/queries.go
+@@ -1406,11 +1406,7 @@ func (db *DB) GetMetadataCacheStats() ([]MetadataCacheStats, error) {
+ 
+ func (db *DB) GetMetadataCache(ecosystem, name string) (*MetadataCacheEntry, error) {
+ 	var entry MetadataCacheEntry
+-	query := db.Rebind(`
+-		SELECT id, ecosystem, name, storage_path, etag, link, content_type, content_encoding,
+-		       content_digest, upstream_url, size, last_modified, fetched_at, last_accessed_at, created_at, updated_at
+-		FROM metadata_cache WHERE ecosystem = ? AND name = ?
+-	`)
++	query := db.Rebind(`SELECT ` + metadataCacheColumns + ` FROM metadata_cache WHERE ecosystem = ? AND name = ?`)
+ 	err := db.Get(&entry, query, ecosystem, name)
+ 	if err == sql.ErrNoRows {
+ 		return nil, nil
+@@ -1441,28 +1437,42 @@ func (db *DB) RecentMetadataDocuments(ecosystem string, cutoff time.Time) ([]Met
+ 	return docs, err
+ }
+ 
+-// RefreshMetadataCache sets fetched_at on the metadata cache row for ecosystem
+-// and name, provided the row still records digest, and reports whether it did.
+-// It is for an upstream 304, which leaves the stored document as it is.
+-func (db *DB) RefreshMetadataCache(ecosystem, name, digest string, fetchedAt time.Time) (bool, error) {
+-	// fetched_at is stored in UTC, as in UpsertMetadataCache.
+-	res, err := db.Exec(db.Rebind(`
+-		UPDATE metadata_cache SET fetched_at = ?, updated_at = ?
++// metadataCacheColumns are the columns of a metadata cache row, in the
++// order MetadataCacheEntry scans them.
++const metadataCacheColumns = `id, ecosystem, name, storage_path, etag, link, content_type, content_encoding,
++		       content_digest, upstream_url, size, last_modified, fetched_at, last_accessed_at, created_at, updated_at`
++
++// ConfirmMetadataCache records that upstream confirmed the cached document
++// for ecosystem and name as current, as an upstream 304 does, provided the
++// row still records digest. It moves fetched_at on to fetchedAt, records
++// upstreamURL when the row has no URL yet, and marks the document served
++// now, all in one statement, and returns the row as it then is. It returns
++// nil when the row no longer records digest: a concurrent fetch has replaced
++// the document, and the caller's copy is stale. The stored bytes are left
++// as they are.
++func (db *DB) ConfirmMetadataCache(ecosystem, name, digest, upstreamURL string, fetchedAt time.Time) (*MetadataCacheEntry, error) {
++	now := time.Now()
++	var entry MetadataCacheEntry
++	// fetched_at and last_accessed_at are stored in UTC, as in
++	// UpsertMetadataCache and RecordMetadataHit; the access time only moves
++	// forward, as a hit's does. The statement writes, so it runs on the
++	// writer rather than the reader pool Get uses.
++	err := db.DB.Get(&entry, db.Rebind(`
++		UPDATE metadata_cache
++		SET fetched_at = ?, updated_at = ?,
++		    upstream_url = COALESCE(upstream_url, ?),
++		    last_accessed_at = CASE WHEN last_accessed_at IS NULL OR last_accessed_at < ? THEN ? ELSE last_accessed_at END
+ 		WHERE ecosystem = ? AND name = ? AND content_digest = ?
+-	`), fetchedAt.UTC(), time.Now(), ecosystem, name, digest)
++		RETURNING `+metadataCacheColumns),
++		fetchedAt.UTC(), now, sql.NullString{String: upstreamURL, Valid: upstreamURL != ""},
++		now.UTC(), now.UTC(), ecosystem, name, digest)
++	if errors.Is(err, sql.ErrNoRows) {
++		return nil, nil
++	}
+ 	if err != nil {
+-		return false, err
++		return nil, err
+ 	}
+-	n, err := res.RowsAffected()
+-	return n > 0, err
+-}
+-
+-// SetMetadataUpstreamURL records the upstream URL of the metadata cache row
+-// for ecosystem and name, for rows cached before URLs were recorded.
+-func (db *DB) SetMetadataUpstreamURL(ecosystem, name, upstreamURL string) error {
+-	_, err := db.Exec(db.Rebind(`UPDATE metadata_cache SET upstream_url = ? WHERE ecosystem = ? AND name = ?`),
+-		upstreamURL, ecosystem, name)
+-	return err
++	return &entry, nil
+ }
+ 
+ // MoveMetadataCache points the metadata cache row for ecosystem and name at
+diff --git a/internal/handler/handler.go b/internal/handler/handler.go
+index 1bef20a..05faa84 100644
+--- a/internal/handler/handler.go
++++ b/internal/handler/handler.go
+@@ -2227,32 +2227,19 @@ func (p *Proxy) refreshMetadataBlob(ecosystem, cacheKey string, meta *upstreamMe
+ 	if entry == nil || p.DB == nil || !entry.ContentDigest.Valid {
+ 		return "", nil
+ 	}
+-	refreshed, err := p.DB.RefreshMetadataCache(ecosystem, cacheKey, entry.ContentDigest.String, time.Now())
++	confirmed, err := p.DB.ConfirmMetadataCache(ecosystem, cacheKey, entry.ContentDigest.String, meta.url, time.Now())
+ 	if err != nil {
+ 		// The bytes were checked against the row and upstream confirmed
+ 		// them; only fetched_at stays behind, so they are still served.
+ 		p.Logger.Warn("failed to refresh cached metadata", "ecosystem", ecosystem, "key", cacheKey, "error", err)
+ 		return entry.ContentDigest.String, nil
+ 	}
+-	if !refreshed {
++	if confirmed == nil {
+ 		return "", errStale304
+ 	}
+-	p.recordMetadataUpstreamURL(ecosystem, cacheKey, entry, meta.url)
+-	p.recordMetadataRead(entry)
+ 	return entry.ContentDigest.String, nil
+ }
+ 
+-// recordMetadataUpstreamURL records upstreamURL on the cache row entry, a
+-// row upstream confirmed with 304, when the row has none yet.
+-func (p *Proxy) recordMetadataUpstreamURL(ecosystem, cacheKey string, entry *database.MetadataCacheEntry, upstreamURL string) {
+-	if entry.UpstreamURL.Valid || upstreamURL == "" {
+-		return
+-	}
+-	if err := p.DB.SetMetadataUpstreamURL(ecosystem, cacheKey, upstreamURL); err != nil {
+-		p.Logger.Warn("failed to record metadata upstream URL", "ecosystem", ecosystem, "key", cacheKey, "error", err)
+-	}
+-}
+-
+ // cacheMetadataBlob stores metadata bytes in storage and updates the
+ // database. It returns the digest it recorded for the bytes, or "" when they
+ // were not cached.
+diff --git a/internal/handler/metadata_relay_test.go b/internal/handler/metadata_relay_test.go
+index 8132ab8..0b5c6aa 100644
+--- a/internal/handler/metadata_relay_test.go
++++ b/internal/handler/metadata_relay_test.go
+@@ -88,7 +88,7 @@ func (rm *relayedMetadata) expire(t *testing.T) {
+ 	if err != nil || entry == nil {
+ 		t.Fatalf("no cache row: %v", err)
+ 	}
+-	if _, err := rm.proxy.DB.RefreshMetadataCache("test", "doc", entry.ContentDigest.String, time.Now().Add(-2*time.Hour)); err != nil {
++	if _, err := rm.proxy.DB.ConfirmMetadataCache("test", "doc", entry.ContentDigest.String, "", time.Now().Add(-2*time.Hour)); err != nil {
+ 		t.Fatal(err)
+ 	}
+ }
+diff --git a/internal/handler/metadata_stored.go b/internal/handler/metadata_stored.go
+index 47a360d..3447eed 100644
+--- a/internal/handler/metadata_stored.go
++++ b/internal/handler/metadata_stored.go
+@@ -193,13 +193,11 @@ func (p *Proxy) storeUpstreamMetadata(ctx context.Context, ecosystem, cacheKey,
+ 		if !p.storedCopyConfirmed(ctx, entry, acceptEncoding != "") {
+ 			return nil, errStale304
+ 		}
+-		refreshed, err := p.DB.RefreshMetadataCache(ecosystem, cacheKey, entry.ContentDigest.String, time.Now())
+-		if err != nil || !refreshed {
++		confirmed, err := p.DB.ConfirmMetadataCache(ecosystem, cacheKey, entry.ContentDigest.String, upstreamURL, time.Now())
++		if err != nil || confirmed == nil {
+ 			return nil, errStale304
+ 		}
+-		p.recordMetadataUpstreamURL(ecosystem, cacheKey, entry, upstreamURL)
+-		p.recordMetadataRead(entry)
+-		return p.currentMetadataEntry(ecosystem, cacheKey, entry), nil
++		return confirmed, nil
+ 	}
+ 	if err := upstreamMetadataStatus(resp); err != nil {
+ 		return nil, err
+diff --git a/internal/handler/npm_tarball_test.go b/internal/handler/npm_tarball_test.go
+index 14fda18..32ae9b9 100644
+--- a/internal/handler/npm_tarball_test.go
++++ b/internal/handler/npm_tarball_test.go
+@@ -413,8 +413,8 @@ func TestNPMTarballCooldownRefreshIgnoresSharedStale(t *testing.T) {
+ 	}
+ 	setFetchedAt := func(at time.Time) {
+ 		t.Helper()
+-		if ok, err := p.DB.RefreshMetadataCache("npm", cacheKey, row.ContentDigest.String, at); err != nil || !ok {
+-			t.Fatalf("setting fetched_at: %t, %v", ok, err)
++		if confirmed, err := p.DB.ConfirmMetadataCache("npm", cacheKey, row.ContentDigest.String, "", at); err != nil || confirmed == nil {
++			t.Fatalf("setting fetched_at: %+v, %v", confirmed, err)
+ 		}
+ 	}
+ 
+diff --git a/internal/handler/pypi_root.go b/internal/handler/pypi_root.go
+index 14f1185..d91331e 100644
+--- a/internal/handler/pypi_root.go
++++ b/internal/handler/pypi_root.go
+@@ -133,6 +133,18 @@ func (h *PyPIHandler) storeSimpleRoot(req *http.Request, key string, resp *http.
+ 	resp.Body = h.cacheSimpleRoot(req.Context(), key, req.URL.String(), &headers, resp.Body, limit, release)
+ }
+ 
++// confirmSimpleRoot records that upstream confirmed the stored root page
++// entry describes with 304, and reports whether the row still describes it.
++// Confirming the row also marks it served.
++func (h *PyPIHandler) confirmSimpleRoot(key string, entry *database.MetadataCacheEntry) bool {
++	row, err := h.proxy.DB.ConfirmMetadataCache("pypi", key, entry.ContentDigest.String, "", time.Now())
++	if err != nil || row == nil {
++		return false
++	}
++	metrics.RecordMetadataCacheHit("pypi", int(entry.Size.Int64))
++	return true
++}
++
+ // Read validators from the stored headers so existing root entries can be revalidated.
+ func (h *PyPIHandler) revalidateSimpleRoot(req *http.Request, key string, entry *database.MetadataCacheEntry, cached *http.Response, failedElsewhere bool) (*http.Response, bool, error) {
+ 	p := h.proxy
+@@ -158,14 +170,14 @@ func (h *PyPIHandler) revalidateSimpleRoot(req *http.Request, key string, entry
+ 	if (confirmed || stale && allowsStaleSimpleRoot(cached.Header)) && ctx.Err() == nil && p.storedCopyConfirmed(ctx, entry, true) {
+ 		if stale {
+ 			cached.Header.Add("Warning", staleWarning)
++			p.recordStreamedMetadataHit("pypi", entry)
+ 		} else {
+-			confirmed, err = p.DB.RefreshMetadataCache("pypi", key, entry.ContentDigest.String, time.Now())
++			confirmed = h.confirmSimpleRoot(key, entry)
+ 		}
+-		if stale || (confirmed && err == nil) {
++		if stale || confirmed {
+ 			if resp != nil {
+ 				_ = resp.Body.Close()
+ 			}
+-			p.recordStreamedMetadataHit("pypi", entry)
+ 			return cached, stale, nil
+ 		}
+ 	}
+-- 
+2.43.0
+
