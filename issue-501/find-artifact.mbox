@@ -1,0 +1,1189 @@
+From 3106367b24da57e16a56ab4dd7d526ec06c4f652 Mon Sep 17 00:00:00 2001
+From: Simon Chrzanowski <simonch@gmx.de>
+Date: Tue, 15 Dec 2026 16:20:14 +0000
+Subject: [PATCH] Find artifacts in one lookup
+
+The handler read an artifact's record with GetArtifact and what serving
+it from the cache takes with GetCachedArtifact, and a cache miss read
+both: one found nothing cached, the other told a pushed artifact from
+an upstream one. FindArtifact returns both from one query, so a miss
+costs one lookup instead of two, and the handler calls neither of the
+old methods. GetCachedArtifact is removed.
+
+When the cache lookup discarded an unusable record, or found an object
+it couldn't serve, the miss looks the record up again, as the discard
+may have changed it.
+
+Part of step 3 of #501.
+---
+ internal/database/artifact_lookup.go      | 75 ++++++++++++++++++++
+ internal/database/artifact_lookup_test.go | 69 +++++++++++++++++++
+ internal/database/database_test.go        | 14 ++--
+ internal/database/metadata_prune_test.go  |  4 +-
+ internal/database/queries.go              | 52 --------------
+ internal/database/read_pool_bench_test.go |  8 +--
+ internal/database/read_pool_test.go       | 12 ++--
+ internal/handler/artifact_acquire.go      |  6 +-
+ internal/handler/artifact_open.go         | 20 +++---
+ internal/handler/artifact_open_test.go    | 57 +++++++++++++--
+ internal/handler/composer.go              |  5 +-
+ internal/handler/generic.go               |  4 +-
+ internal/handler/go.go                    | 15 ++--
+ internal/handler/handler.go               | 84 ++++++++++++++---------
+ internal/handler/hosted.go                | 16 ++---
+ internal/handler/hosted_test.go           |  9 +++
+ internal/handler/npm_integrity_test.go    |  2 +-
+ internal/handler/npm_refresh_test.go      |  2 +-
+ internal/handler/pub.go                   |  5 +-
+ internal/handler/scan_test.go             | 24 +++----
+ internal/handler/stale_cache_test.go      |  2 +-
+ internal/handler/stream_artifacts_test.go |  4 +-
+ internal/handler/swift_test.go            |  6 +-
+ internal/handler/unrecorded_test.go       |  8 +--
+ 24 files changed, 338 insertions(+), 165 deletions(-)
+ create mode 100644 internal/database/artifact_lookup.go
+ create mode 100644 internal/database/artifact_lookup_test.go
+
+diff --git a/internal/database/artifact_lookup.go b/internal/database/artifact_lookup.go
+new file mode 100644
+index 0000000..a42efe8
+--- /dev/null
++++ b/internal/database/artifact_lookup.go
+@@ -0,0 +1,75 @@
++package database
++
++import (
++	"database/sql"
++	"errors"
++
++	"github.com/git-pkgs/artifacts"
++	"github.com/opencontainers/go-digest"
++)
++
++// FoundArtifact is what FindArtifact knows about an artifact.
++type FoundArtifact struct {
++	// Record is the artifact's record, or nil when it has none.
++	Record *Artifact
++	// Cached holds what serving the artifact from the cache takes. It is
++	// nil unless Record points at a fetched object and its version belongs
++	// to the package FindArtifact was asked about.
++	Cached *CachedArtifact
++}
++
++// foundArtifactRow is an artifact record with the columns of its version
++// and package that serving it from the cache takes. Ecosystem is null when
++// the version isn't the asked package's.
++type foundArtifactRow struct {
++	Artifact
++	Ecosystem sql.NullString `db:"ecosystem"`
++	Integrity sql.NullString `db:"integrity"`
++}
++
++// FindArtifact looks up the artifact cached for packagePURL under
++// versionPURL and filename in one query. It returns the record whether or
++// not its object is cached, so a caller that misses the cache can tell a
++// pushed artifact or an earlier fetch from no record at all without asking
++// again. The result is never nil when the error is.
++//
++// Cached is built without validation: a malformed hash or integrity value
++// is left to the caller, which discards the record and fetches the artifact
++// again rather than failing the request.
++func (db *DB) FindArtifact(packagePURL, versionPURL, filename string) (*FoundArtifact, error) {
++	var row foundArtifactRow
++	query := db.Rebind(`
++		SELECT artifacts.id, artifacts.version_purl, artifacts.filename, artifacts.upstream_url,
++		       artifacts.storage_path, artifacts.content_hash, artifacts.size, artifacts.content_type,
++		       artifacts.fetched_at, artifacts.hit_count, artifacts.last_accessed_at,
++		       artifacts.created_at, artifacts.updated_at, artifacts.source,
++		       packages.ecosystem, versions.integrity
++		FROM artifacts
++		LEFT JOIN versions ON versions.purl = artifacts.version_purl
++		LEFT JOIN packages ON packages.purl = versions.package_purl AND packages.purl = ?
++		WHERE artifacts.version_purl = ? AND artifacts.filename = ?
++	`)
++	err := db.Get(&row, query, packagePURL, versionPURL, filename)
++	if errors.Is(err, sql.ErrNoRows) {
++		return &FoundArtifact{}, nil
++	}
++	if err != nil {
++		return nil, err
++	}
++	found := &FoundArtifact{Record: &row.Artifact}
++	if row.Ecosystem.Valid && row.IsCached() {
++		found.Cached = &CachedArtifact{
++			Ecosystem:   row.Ecosystem.String,
++			StoragePath: row.StoragePath.String,
++			Integrity:   row.Integrity,
++			Artifact: artifacts.Artifact{
++				PURL:      versionPURL,
++				Digest:    digest.Digest("sha256:" + row.ContentHash.String),
++				Size:      row.Size.Int64,
++				Filename:  filename,
++				MediaType: row.ContentType.String,
++			},
++		}
++	}
++	return found, nil
++}
+diff --git a/internal/database/artifact_lookup_test.go b/internal/database/artifact_lookup_test.go
+new file mode 100644
+index 0000000..09a5e28
+--- /dev/null
++++ b/internal/database/artifact_lookup_test.go
+@@ -0,0 +1,69 @@
++package database
++
++import (
++	"testing"
++)
++
++// cachedArtifact returns what FindArtifact finds to serve from the cache.
++func cachedArtifact(db *DB, packagePURL, versionPURL, filename string) (*CachedArtifact, error) {
++	found, err := db.FindArtifact(packagePURL, versionPURL, filename)
++	if err != nil {
++		return nil, err
++	}
++	return found.Cached, nil
++}
++
++func TestFindArtifactRecord(t *testing.T) {
++	runWithBothDatabases(t, func(t *testing.T, db *DB) {
++		const (
++			packagePURL = "pkg:npm/lodash"
++			versionPURL = "pkg:npm/lodash@4.17.21"
++			filename    = "lodash-4.17.21.tgz"
++		)
++		found, err := db.FindArtifact(packagePURL, versionPURL, filename)
++		if err != nil {
++			t.Fatalf("FindArtifact without a record: %v", err)
++		}
++		if found == nil || found.Record != nil || found.Cached != nil {
++			t.Fatalf("FindArtifact without a record = %+v, want an empty result", found)
++		}
++
++		seedCachedArtifactTestData(t, db, packagePURL, versionPURL, filename)
++		found, err = db.FindArtifact(packagePURL, versionPURL, filename)
++		if err != nil {
++			t.Fatalf("FindArtifact: %v", err)
++		}
++		if found.Record == nil || found.Cached != nil {
++			t.Fatalf("FindArtifact before caching = %+v, want the record alone", found)
++		}
++		if found.Record.UpstreamURL == "" || found.Record.StoragePath.Valid {
++			t.Errorf("record = %+v, want its upstream URL and no storage path", found.Record)
++		}
++
++		if err := db.MarkArtifactCached(versionPURL, filename, "/cache/npm/"+filename,
++			testContentHash, 12345, "application/gzip"); err != nil {
++			t.Fatalf("MarkArtifactCached: %v", err)
++		}
++		found, err = db.FindArtifact("pkg:npm/other", versionPURL, filename)
++		if err != nil {
++			t.Fatalf("FindArtifact with another package: %v", err)
++		}
++		if found.Record == nil || found.Cached != nil {
++			t.Fatalf("FindArtifact with another package = %+v, want the record alone", found)
++		}
++		if found.Record.StoragePath.String != "/cache/npm/"+filename || found.Record.Source != SourceUpstream {
++			t.Errorf("record = %+v, want the cached path and source %q", found.Record, SourceUpstream)
++		}
++
++		if err := db.DiscardArtifact(versionPURL, filename, "/cache/npm/"+filename); err != nil {
++			t.Fatalf("DiscardArtifact: %v", err)
++		}
++		found, err = db.FindArtifact(packagePURL, versionPURL, filename)
++		if err != nil {
++			t.Fatalf("FindArtifact after discard: %v", err)
++		}
++		if found.Record == nil || found.Cached != nil || found.Record.StoragePath.Valid {
++			t.Fatalf("FindArtifact after discard = %+v, want the record without its object", found)
++		}
++	})
++}
+diff --git a/internal/database/database_test.go b/internal/database/database_test.go
+index 241354b..cedede8 100644
+--- a/internal/database/database_test.go
++++ b/internal/database/database_test.go
+@@ -244,7 +244,7 @@ func TestArtifactCRUD(t *testing.T) {
+ 	})
+ }
+ 
+-func TestGetCachedArtifact(t *testing.T) {
++func TestFindArtifactCached(t *testing.T) {
+ 	runWithBothDatabases(t, func(t *testing.T, db *DB) {
+ 		const (
+ 			packagePURL = "pkg:npm/lodash"
+@@ -253,9 +253,9 @@ func TestGetCachedArtifact(t *testing.T) {
+ 		)
+ 		seedCachedArtifactTestData(t, db, packagePURL, versionPURL, filename)
+ 
+-		cached, err := db.GetCachedArtifact(packagePURL, versionPURL, filename)
++		cached, err := cachedArtifact(db, packagePURL, versionPURL, filename)
+ 		if err != nil {
+-			t.Fatalf("GetCachedArtifact before cache failed: %v", err)
++			t.Fatalf("FindArtifact before cache failed: %v", err)
+ 		}
+ 		if cached != nil {
+ 			t.Fatalf("expected no cached artifact, got %+v", cached)
+@@ -266,9 +266,9 @@ func TestGetCachedArtifact(t *testing.T) {
+ 			t.Fatalf("MarkArtifactCached failed: %v", err)
+ 		}
+ 
+-		cached, err = db.GetCachedArtifact(packagePURL, versionPURL, filename)
++		cached, err = cachedArtifact(db, packagePURL, versionPURL, filename)
+ 		if err != nil {
+-			t.Fatalf("GetCachedArtifact failed: %v", err)
++			t.Fatalf("FindArtifact failed: %v", err)
+ 		}
+ 		if cached == nil {
+ 			t.Fatal("expected cached artifact, got nil")
+@@ -298,9 +298,9 @@ func TestGetCachedArtifact(t *testing.T) {
+ 			t.Errorf("expected cached integrity, got %q", cached.Integrity.String)
+ 		}
+ 
+-		cached, err = db.GetCachedArtifact("pkg:npm/other", versionPURL, filename)
++		cached, err = cachedArtifact(db, "pkg:npm/other", versionPURL, filename)
+ 		if err != nil {
+-			t.Fatalf("GetCachedArtifact with wrong package failed: %v", err)
++			t.Fatalf("FindArtifact with wrong package failed: %v", err)
+ 		}
+ 		if cached != nil {
+ 			t.Fatalf("expected package mismatch to miss cache, got %+v", cached)
+diff --git a/internal/database/metadata_prune_test.go b/internal/database/metadata_prune_test.go
+index 35d74f5..be02400 100644
+--- a/internal/database/metadata_prune_test.go
++++ b/internal/database/metadata_prune_test.go
+@@ -280,9 +280,9 @@ func TestPruneVersionRacingWrites(t *testing.T) {
+ func checkPushKept(packagePURL, filename string) func(t *testing.T, db *DB, versionPURL string) {
+ 	return func(t *testing.T, db *DB, versionPURL string) {
+ 		t.Helper()
+-		cached, err := db.GetCachedArtifact(packagePURL, versionPURL, filename)
++		cached, err := cachedArtifact(db, packagePURL, versionPURL, filename)
+ 		if err != nil {
+-			t.Fatalf("GetCachedArtifact: %v", err)
++			t.Fatalf("FindArtifact: %v", err)
+ 		}
+ 		if cached == nil {
+ 			t.Errorf("pushed file lost: artifact %d, version %d, package %d rows",
+diff --git a/internal/database/queries.go b/internal/database/queries.go
+index c7a0fb3..60b4aaf 100644
+--- a/internal/database/queries.go
++++ b/internal/database/queries.go
+@@ -9,9 +9,7 @@ import (
+ 	"strings"
+ 	"time"
+ 
+-	"github.com/git-pkgs/artifacts"
+ 	"github.com/git-pkgs/purl"
+-	"github.com/opencontainers/go-digest"
+ )
+ 
+ // Package queries
+@@ -342,28 +340,6 @@ func (db *DB) GetArtifact(versionPURL, filename string) (*Artifact, error) {
+ 	return &a, nil
+ }
+ 
+-// GetCachedArtifact returns the fields needed to serve a cached artifact.
+-func (db *DB) GetCachedArtifact(packagePURL, versionPURL, filename string) (*CachedArtifact, error) {
+-	var row cachedArtifactRow
+-	query := db.Rebind(`
+-		SELECT packages.ecosystem, artifacts.storage_path, artifacts.content_hash, artifacts.size,
+-		       artifacts.content_type, versions.integrity
+-		FROM artifacts
+-		JOIN versions ON versions.purl = artifacts.version_purl
+-		JOIN packages ON packages.purl = versions.package_purl
+-		WHERE packages.purl = ? AND artifacts.version_purl = ? AND artifacts.filename = ?
+-		  AND artifacts.storage_path IS NOT NULL AND artifacts.fetched_at IS NOT NULL
+-	`)
+-	err := db.Get(&row, query, packagePURL, versionPURL, filename)
+-	if err == sql.ErrNoRows {
+-		return nil, nil
+-	}
+-	if err != nil {
+-		return nil, err
+-	}
+-	return row.artifact(versionPURL, filename), nil
+-}
+-
+ // StoredContent is a stored object with a given content hash.
+ type StoredContent struct {
+ 	StoragePath string         `db:"storage_path"`
+@@ -392,34 +368,6 @@ func (db *DB) FindStoredContent(hash string) (*StoredContent, error) {
+ 	return &found, nil
+ }
+ 
+-type cachedArtifactRow struct {
+-	Ecosystem   string         `db:"ecosystem"`
+-	StoragePath string         `db:"storage_path"`
+-	ContentHash sql.NullString `db:"content_hash"`
+-	Size        sql.NullInt64  `db:"size"`
+-	ContentType sql.NullString `db:"content_type"`
+-	Integrity   sql.NullString `db:"integrity"`
+-}
+-
+-// artifact converts a cached artifact row to a CachedArtifact without
+-// validation. A malformed hash or integrity value is handled by
+-// checkCache, which clears the record and treats the request as a cache
+-// miss so the client is served a fresh fetch instead of an error.
+-func (row cachedArtifactRow) artifact(versionPURL, filename string) *CachedArtifact {
+-	return &CachedArtifact{
+-		Ecosystem:   row.Ecosystem,
+-		StoragePath: row.StoragePath,
+-		Integrity:   row.Integrity,
+-		Artifact: artifacts.Artifact{
+-			PURL:      versionPURL,
+-			Digest:    digest.Digest("sha256:" + row.ContentHash.String),
+-			Size:      row.Size.Int64,
+-			Filename:  filename,
+-			MediaType: row.ContentType.String,
+-		},
+-	}
+-}
+-
+ func (db *DB) GetArtifactByPath(storagePath string) (*Artifact, error) {
+ 	var a Artifact
+ 	query := db.Rebind(`
+diff --git a/internal/database/read_pool_bench_test.go b/internal/database/read_pool_bench_test.go
+index bae4cc5..dab22f5 100644
+--- a/internal/database/read_pool_bench_test.go
++++ b/internal/database/read_pool_bench_test.go
+@@ -77,9 +77,9 @@ func benchKey(i int) (pkgPURL, versionPURL, filename string) {
+ 
+ func lookup(b *testing.B, db *DB, i int) {
+ 	pkgPURL, versionPURL, filename := benchKey(i % benchArtifacts)
+-	art, err := db.GetCachedArtifact(pkgPURL, versionPURL, filename)
++	art, err := cachedArtifact(db, pkgPURL, versionPURL, filename)
+ 	if err != nil || art == nil {
+-		b.Fatalf("GetCachedArtifact(%s, %s) = %v, %v", versionPURL, filename, art, err)
++		b.Fatalf("FindArtifact(%s, %s) = %v, %v", versionPURL, filename, art, err)
+ 	}
+ }
+ 
+@@ -91,7 +91,7 @@ var poolModes = []struct {
+ 	{"read-pool", false},
+ }
+ 
+-// BenchmarkSQLiteParallelLookups runs GetCachedArtifact from parallel
++// BenchmarkSQLiteParallelLookups runs FindArtifact from parallel
+ // goroutines, as concurrent downloads do.
+ func BenchmarkSQLiteParallelLookups(b *testing.B) {
+ 	path := filepath.Join(b.TempDir(), "bench.db")
+@@ -110,7 +110,7 @@ func BenchmarkSQLiteParallelLookups(b *testing.B) {
+ 	}
+ }
+ 
+-// BenchmarkSQLiteLookupDuringStats runs GetCachedArtifact one at a time
++// BenchmarkSQLiteLookupDuringStats runs FindArtifact one at a time
+ // while another goroutine keeps running GetEcosystemStats and GetCacheStats,
+ // as the metrics updater and the dashboard do. It reports the slowest lookup.
+ func BenchmarkSQLiteLookupDuringStats(b *testing.B) {
+diff --git a/internal/database/read_pool_test.go b/internal/database/read_pool_test.go
+index 20436e1..bd6f76a 100644
+--- a/internal/database/read_pool_test.go
++++ b/internal/database/read_pool_test.go
+@@ -178,7 +178,7 @@ func TestSQLiteReadNotBlockedBySlowRead(t *testing.T) {
+ 	done := make(chan result, 1)
+ 	go func() {
+ 		var r result
+-		r.art, r.err = db.GetCachedArtifact("pkg:npm/left-pad", "pkg:npm/left-pad@1.3.0", "left-pad-1.3.0.tgz")
++		r.art, r.err = cachedArtifact(db, "pkg:npm/left-pad", "pkg:npm/left-pad@1.3.0", "left-pad-1.3.0.tgz")
+ 		if r.err == nil {
+ 			r.err = db.GetContext(ctx, &r.pending, `SELECT COUNT(*) FROM pending_deletes`)
+ 		}
+@@ -244,9 +244,9 @@ func TestSQLiteMemoryDatabaseSharesOneConnection(t *testing.T) {
+ 		t.Fatalf("CreateSchema: %v", err)
+ 	}
+ 	seedOnePackage(t, db)
+-	art, err := db.GetCachedArtifact("pkg:npm/left-pad", "pkg:npm/left-pad@1.3.0", "left-pad-1.3.0.tgz")
++	art, err := cachedArtifact(db, "pkg:npm/left-pad", "pkg:npm/left-pad@1.3.0", "left-pad-1.3.0.tgz")
+ 	if err != nil || art == nil {
+-		t.Fatalf("GetCachedArtifact = %v, %v", art, err)
++		t.Fatalf("FindArtifact = %v, %v", art, err)
+ 	}
+ }
+ 
+@@ -325,9 +325,9 @@ func TestSQLiteExistingRollbackJournalDatabase(t *testing.T) {
+ 	if err := db.reader.Get(&mode, "PRAGMA journal_mode"); err != nil || mode != "wal" {
+ 		t.Fatalf("reader journal_mode = %q, %v; want wal", mode, err)
+ 	}
+-	art, err := db.GetCachedArtifact("pkg:npm/left-pad", "pkg:npm/left-pad@1.3.0", "left-pad-1.3.0.tgz")
++	art, err := cachedArtifact(db, "pkg:npm/left-pad", "pkg:npm/left-pad@1.3.0", "left-pad-1.3.0.tgz")
+ 	if err != nil || art == nil {
+-		t.Fatalf("GetCachedArtifact = %v, %v", art, err)
++		t.Fatalf("FindArtifact = %v, %v", art, err)
+ 	}
+ }
+ 
+@@ -371,7 +371,7 @@ func TestSQLiteConcurrentReadsAndWrites(t *testing.T) {
+ 	run(func(int) error { return db.RecordArtifactHit("pkg:npm/left-pad@1.3.0", "left-pad-1.3.0.tgz") })
+ 	for range 4 {
+ 		run(func(int) error {
+-			art, err := db.GetCachedArtifact("pkg:npm/left-pad", "pkg:npm/left-pad@1.3.0", "left-pad-1.3.0.tgz")
++			art, err := cachedArtifact(db, "pkg:npm/left-pad", "pkg:npm/left-pad@1.3.0", "left-pad-1.3.0.tgz")
+ 			if err == nil && art == nil {
+ 				err = errors.New("seeded artifact not found")
+ 			}
+diff --git a/internal/handler/artifact_acquire.go b/internal/handler/artifact_acquire.go
+index cb3bf0c..69473d5 100644
+--- a/internal/handler/artifact_acquire.go
++++ b/internal/handler/artifact_acquire.go
+@@ -244,11 +244,11 @@ func (p *Proxy) Acquire(ctx context.Context, req ArtifactRequest) (*ApprovedArti
+ // disagrees with upstreamHash, or whose object is gone or cannot be checked,
+ // as a miss.
+ func (p *Proxy) findCached(ctx context.Context, pkgPURL, versionPURL, filename, upstreamHash string) (*ApprovedArtifact, error) {
+-	a, err := p.findStored(pkgPURL, versionPURL, filename)
++	a, found, err := p.findStored(pkgPURL, versionPURL, filename)
+ 	if err == nil && a == nil {
+ 		var moved bool
+ 		if moved, err = p.rekeyLegacyGoArtifact(pkgPURL, versionPURL, filename); err == nil && moved {
+-			a, err = p.findStored(pkgPURL, versionPURL, filename)
++			a, found, err = p.findStored(pkgPURL, versionPURL, filename)
+ 		}
+ 	}
+ 	if err != nil {
+@@ -265,5 +265,5 @@ func (p *Proxy) findCached(ctx context.Context, pkgPURL, versionPURL, filename,
+ 	} else if a != nil {
+ 		return nil, nil
+ 	}
+-	return nil, p.localArtifactMiss(versionPURL, filename)
++	return nil, p.localArtifactMiss(found, pkgPURL, versionPURL, filename)
+ }
+diff --git a/internal/handler/artifact_open.go b/internal/handler/artifact_open.go
+index d89d2f6..6c7da69 100644
+--- a/internal/handler/artifact_open.go
++++ b/internal/handler/artifact_open.go
+@@ -52,21 +52,23 @@ func (a *ApprovedArtifact) Release() {
+ }
+ 
+ // findStored returns the artifact cached under pkgPURL, versionPURL and
+-// filename, or nil when none is. A record whose integrity metadata can't
+-// be used is discarded and reported as a miss, so the caller fetches the
+-// artifact again. It doesn't look at the stored object.
+-func (p *Proxy) findStored(pkgPURL, versionPURL, filename string) (*ApprovedArtifact, error) {
+-	record, err := p.DB.GetCachedArtifact(pkgPURL, versionPURL, filename)
++// filename, or nil when none is, and what the lookup found. A record whose
++// integrity metadata can't be used is discarded and reported as a miss, so
++// the caller fetches the artifact again; what was found is then nil, as the
++// record has changed since. It doesn't look at the stored object.
++func (p *Proxy) findStored(pkgPURL, versionPURL, filename string) (*ApprovedArtifact, *database.FoundArtifact, error) {
++	found, err := p.DB.FindArtifact(pkgPURL, versionPURL, filename)
+ 	if err != nil {
+-		return nil, fmt.Errorf("checking artifact cache: %w", err)
++		return nil, nil, fmt.Errorf("checking artifact cache: %w", err)
+ 	}
++	record := found.Cached
+ 	if record == nil {
+-		return nil, nil
++		return nil, found, nil
+ 	}
+ 	checks, err := newIntegrityChecks(record.Artifact.Digest.Encoded(), record.Integrity.String)
+ 	if err != nil {
+ 		p.rejectUnusableCacheRecord(record, versionPURL, filename, err)
+-		return nil, nil
++		return nil, nil, nil
+ 	}
+ 	return &ApprovedArtifact{
+ 		Artifact:    record.Artifact,
+@@ -74,7 +76,7 @@ func (p *Proxy) findStored(pkgPURL, versionPURL, filename string) (*ApprovedArti
+ 		cached:      true,
+ 		ecosystem:   record.Ecosystem,
+ 		checks:      checks,
+-	}, nil
++	}, found, nil
+ }
+ 
+ // Open delivers an approved artifact. It returns nil for a cached one that
+diff --git a/internal/handler/artifact_open_test.go b/internal/handler/artifact_open_test.go
+index c275e84..64e40ca 100644
+--- a/internal/handler/artifact_open_test.go
++++ b/internal/handler/artifact_open_test.go
+@@ -3,9 +3,11 @@ package handler
+ import (
+ 	"context"
+ 	"database/sql"
++	"errors"
+ 	"io"
+ 	"testing"
+ 
++	"github.com/git-pkgs/proxy/internal/database"
+ 	"github.com/git-pkgs/proxy/internal/storage"
+ 	"github.com/git-pkgs/purl"
+ )
+@@ -18,13 +20,22 @@ func openTestArtifact(t *testing.T) (*Proxy, *mockStorage, *ApprovedArtifact) {
+ 	t.Helper()
+ 	proxy, db, store, _ := setupTestProxy(t)
+ 	seedPackage(t, db, store, "npm", "demo", "1.0.0", "demo-1.0.0.tgz", openTestContent)
+-	a, err := proxy.findStored(purl.MakePURLString("npm", "demo", ""), purl.MakePURLString("npm", "demo", "1.0.0"), "demo-1.0.0.tgz")
++	a, _, err := proxy.findStored(purl.MakePURLString("npm", "demo", ""), purl.MakePURLString("npm", "demo", "1.0.0"), "demo-1.0.0.tgz")
+ 	if err != nil || a == nil {
+ 		t.Fatalf("findStored = %v, %v; want the seeded artifact", a, err)
+ 	}
+ 	return proxy, store, a
+ }
+ 
++// cachedArtifact returns what FindArtifact finds to serve from the cache.
++func cachedArtifact(db *database.DB, packagePURL, versionPURL, filename string) (*database.CachedArtifact, error) {
++	found, err := db.FindArtifact(packagePURL, versionPURL, filename)
++	if err != nil {
++		return nil, err
++	}
++	return found.Cached, nil
++}
++
+ func readAll(t *testing.T, r io.ReadCloser) (string, error) {
+ 	t.Helper()
+ 	defer func() { _ = r.Close() }()
+@@ -37,9 +48,13 @@ func TestFindStored(t *testing.T) {
+ 	if !a.cached || a.StoragePath != "npm/demo/1.0.0/demo-1.0.0.tgz" || a.Artifact.Filename != "demo-1.0.0.tgz" || a.ecosystem != "npm" {
+ 		t.Errorf("findStored = %+v", a)
+ 	}
+-	if got, err := proxy.findStored("pkg:npm/missing", "pkg:npm/missing@1.0.0", "missing-1.0.0.tgz"); err != nil || got != nil {
++	got, found, err := proxy.findStored("pkg:npm/missing", "pkg:npm/missing@1.0.0", "missing-1.0.0.tgz")
++	if err != nil || got != nil {
+ 		t.Errorf("missing artifact = %v, %v; want nil", got, err)
+ 	}
++	if found == nil || found.Record != nil {
++		t.Errorf("lookup of a missing artifact = %+v; want no record", found)
++	}
+ }
+ 
+ func TestFindStoredDiscardsAnUnusableRecord(t *testing.T) {
+@@ -55,10 +70,14 @@ func TestFindStoredDiscardsAnUnusableRecord(t *testing.T) {
+ 		t.Fatal(err)
+ 	}
+ 
+-	if got, err := proxy.findStored(purl.MakePURLString("npm", "demo", ""), versionPURL, "demo-1.0.0.tgz"); err != nil || got != nil {
++	got, found, err := proxy.findStored(purl.MakePURLString("npm", "demo", ""), versionPURL, "demo-1.0.0.tgz")
++	if err != nil || got != nil {
+ 		t.Errorf("findStored = %v, %v; want nil", got, err)
+ 	}
+-	if cached, _ := db.GetCachedArtifact(purl.MakePURLString("npm", "demo", ""), versionPURL, "demo-1.0.0.tgz"); cached != nil {
++	if found != nil {
++		t.Errorf("lookup = %+v; want nil after the record was discarded", found)
++	}
++	if cached, _ := cachedArtifact(db, purl.MakePURLString("npm", "demo", ""), versionPURL, "demo-1.0.0.tgz"); cached != nil {
+ 		t.Error("unusable record still cached")
+ 	}
+ }
+@@ -128,7 +147,7 @@ func TestOpenCorruptObjectIsDiscarded(t *testing.T) {
+ 	if _, err := readAll(t, res.Reader); err == nil {
+ 		t.Error("tampered bytes read without an error")
+ 	}
+-	if cached, _ := proxy.DB.GetCachedArtifact(purl.MakePURLString("npm", "demo", ""), a.Artifact.PURL, a.Artifact.Filename); cached != nil {
++	if cached, _ := cachedArtifact(proxy.DB, purl.MakePURLString("npm", "demo", ""), a.Artifact.PURL, a.Artifact.Filename); cached != nil {
+ 		t.Error("corrupt artifact still cached")
+ 	}
+ }
+@@ -147,3 +166,31 @@ func TestOpenFetchedArtifactSkipsCacheDelivery(t *testing.T) {
+ 		t.Errorf("read %q, %v", got, err)
+ 	}
+ }
++
++// TestLocalArtifactMissGoesByTheLookup checks that a miss is told apart by
++// the record the cache lookup found, and that the record is looked up again
++// only when the lookup gave none.
++func TestLocalArtifactMissGoesByTheLookup(t *testing.T) {
++	proxy, db, _, _ := setupTestProxy(t)
++	const pkgPURL, versionPURL, filename = "pkg:npm/pushed", "pkg:npm/pushed@1.0.0", "pushed-1.0.0.tgz"
++	pushed := func(path string) *database.FoundArtifact {
++		return &database.FoundArtifact{Record: &database.Artifact{
++			VersionPURL: versionPURL, Filename: filename, Source: database.SourceLocal,
++			StoragePath: sql.NullString{String: path, Valid: path != ""},
++		}}
++	}
++	_ = db.Close()
++
++	if err := proxy.localArtifactMiss(pushed("npm/pushed/1.0.0/pushed-1.0.0.tgz"), pkgPURL, versionPURL, filename); !errors.Is(err, ErrHostedArtifactUnavailable) {
++		t.Errorf("stored pushed artifact: err = %v, want ErrHostedArtifactUnavailable", err)
++	}
++	if err := proxy.localArtifactMiss(pushed(""), pkgPURL, versionPURL, filename); !errors.Is(err, ErrHostedArtifactMissing) {
++		t.Errorf("pushed artifact without its object: err = %v, want ErrHostedArtifactMissing", err)
++	}
++	if err := proxy.localArtifactMiss(&database.FoundArtifact{}, pkgPURL, versionPURL, filename); err != nil {
++		t.Errorf("no record: err = %v, want nil", err)
++	}
++	if err := proxy.localArtifactMiss(nil, pkgPURL, versionPURL, filename); err == nil {
++		t.Error("no lookup: err = nil, want the failed lookup against the closed database")
++	}
++}
+diff --git a/internal/handler/composer.go b/internal/handler/composer.go
+index 4a43f5b..d80a6ef 100644
+--- a/internal/handler/composer.go
++++ b/internal/handler/composer.go
+@@ -425,16 +425,17 @@ func (h *ComposerHandler) recordPublishTime(packageName, version string, publish
+ // fix cached the branch head under whatever commit a lock file asked for. The
+ // record is only cleared while it still points at the object checked here.
+ func (h *ComposerHandler) discardOtherCommit(packageName, version, cacheFilename, commit string) {
+-	_, versionPURL, err := packagePURLStrings("composer", packageName, version)
++	pkgPURL, versionPURL, err := packagePURLStrings("composer", packageName, version)
+ 	if err != nil {
+ 		return
+ 	}
+-	record, err := h.proxy.DB.GetArtifact(versionPURL, cacheFilename)
++	found, err := h.proxy.DB.FindArtifact(pkgPURL, versionPURL, cacheFilename)
+ 	if err != nil {
+ 		h.proxy.Logger.Warn("failed to read composer cache record",
+ 			"purl", versionPURL, "filename", cacheFilename, "error", err)
+ 		return
+ 	}
++	record := found.Record
+ 	if record == nil || !record.StoragePath.Valid || strings.Contains(record.UpstreamURL, commit) {
+ 		return
+ 	}
+diff --git a/internal/handler/generic.go b/internal/handler/generic.go
+index cf44803..e1a4142 100644
+--- a/internal/handler/generic.go
++++ b/internal/handler/generic.go
+@@ -373,11 +373,11 @@ func (h *GenericHandler) legacyArtifact(ctx context.Context, repository, downloa
+ 		return nil, err
+ 	}
+ 	filename := repository + "/" + artifact.filename
+-	record, err := h.proxy.DB.GetArtifact(versionPURL, filename)
++	found, err := h.proxy.DB.FindArtifact(pkgPURL, versionPURL, filename)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("checking artifact cache: %w", err)
+ 	}
+-	if record == nil || record.UpstreamURL != downloadURL {
++	if found.Record == nil || found.Record.UpstreamURL != downloadURL {
+ 		return nil, nil
+ 	}
+ 	return h.proxy.checkCache(ctx, pkgPURL, versionPURL, filename)
+diff --git a/internal/handler/go.go b/internal/handler/go.go
+index 4e0360b..74606e4 100644
+--- a/internal/handler/go.go
++++ b/internal/handler/go.go
+@@ -251,14 +251,15 @@ func (p *Proxy) rekeyLegacyGoArtifact(pkgPURL, versionPURL, filename string) (bo
+ 		return false, nil
+ 	}
+ 	name := parsed.FullName()
+-	_, legacyVersion, err := packagePURLStrings("golang", strings.ToLower(name), parsed.Version)
++	legacyPackage, legacyVersion, err := packagePURLStrings("golang", strings.ToLower(name), parsed.Version)
+ 	if err != nil {
+ 		return false, err
+ 	}
+-	record, err := p.DB.GetArtifact(legacyVersion, filename)
++	found, err := p.DB.FindArtifact(legacyPackage, legacyVersion, filename)
+ 	if err != nil {
+ 		return false, fmt.Errorf("reading legacy Go artifact: %w", err)
+ 	}
++	record := found.Record
+ 	if record == nil || !record.StoragePath.Valid || record.Source != database.SourceUpstream {
+ 		return false, nil
+ 	}
+@@ -282,12 +283,16 @@ func (p *Proxy) rekeyLegacyGoArtifact(pkgPURL, versionPURL, filename string) (bo
+ // URL names a different module is discarded and fetched again. Only the
+ // module path is compared, so pointing upstream.go elsewhere keeps the cache.
+ func (h *GoHandler) discardOtherModulesZip(module, escapedModule, version, filename string) {
+-	_, versionPURL, err := packagePURLStrings("golang", module, version)
++	pkgPURL, versionPURL, err := packagePURLStrings("golang", module, version)
+ 	if err != nil {
+ 		return
+ 	}
+-	record, err := h.proxy.DB.GetArtifact(versionPURL, filename)
+-	if err != nil || record == nil || !record.StoragePath.Valid || record.Source == database.SourceLocal {
++	found, err := h.proxy.DB.FindArtifact(pkgPURL, versionPURL, filename)
++	if err != nil {
++		return
++	}
++	record := found.Record
++	if record == nil || !record.StoragePath.Valid || record.Source == database.SourceLocal {
+ 		return
+ 	}
+ 	// Only a URL that names another Go module proves the zip is someone
+diff --git a/internal/handler/handler.go b/internal/handler/handler.go
+index 1bef20a..1b4d848 100644
+--- a/internal/handler/handler.go
++++ b/internal/handler/handler.go
+@@ -444,10 +444,11 @@ func (p *Proxy) HasCachedArtifact(ctx context.Context, ecosystem, name, version,
+ 	if p.StreamArtifacts {
+ 		return false, nil
+ 	}
+-	artifact, err := p.DB.GetCachedArtifact(pkgPURL, versionPURL, filename)
++	found, err := p.DB.FindArtifact(pkgPURL, versionPURL, filename)
+ 	if err != nil {
+ 		return false, fmt.Errorf("checking artifact cache: %w", err)
+ 	}
++	artifact := found.Cached
+ 	if artifact == nil {
+ 		return false, nil
+ 	}
+@@ -478,14 +479,14 @@ func (p *Proxy) ClearCachedArtifact(ecosystem, name, version, filename string) e
+ 	if err != nil {
+ 		return err
+ 	}
+-	cached, err := p.DB.GetCachedArtifact(pkgPURL, versionPURL, filename)
++	found, err := p.DB.FindArtifact(pkgPURL, versionPURL, filename)
+ 	if err != nil {
+ 		return fmt.Errorf("looking up cached artifact: %w", err)
+ 	}
+-	if cached == nil {
++	if found.Cached == nil {
+ 		return nil
+ 	}
+-	return p.DB.DiscardArtifact(versionPURL, filename, cached.StoragePath)
++	return p.DB.DiscardArtifact(versionPURL, filename, found.Cached.StoragePath)
+ }
+ 
+ // checkCache looks up an artifact in the cache. Returns nil if not cached.
+@@ -495,21 +496,26 @@ func (p *Proxy) ClearCachedArtifact(ecosystem, name, version, filename string) e
+ // A miss on a pushed artifact is an error rather than a miss: the caller would
+ // otherwise fetch the upstream copy and replace the pushed one with it.
+ func (p *Proxy) checkCache(ctx context.Context, pkgPURL, versionPURL, filename string) (*CacheResult, error) {
+-	result, err := p.lookupCache(ctx, pkgPURL, versionPURL, filename)
++	result, found, err := p.lookupCache(ctx, pkgPURL, versionPURL, filename)
+ 	if err != nil || result != nil || p.StreamArtifacts {
+ 		return result, err
+ 	}
+-	return nil, p.localArtifactMiss(versionPURL, filename)
++	return nil, p.localArtifactMiss(found, pkgPURL, versionPURL, filename)
+ }
+ 
+ // localArtifactMiss returns ErrHostedArtifactUnavailable when the artifact
+ // was pushed and is stored but couldn't be served, ErrHostedArtifactMissing
+-// when it was pushed and its stored object is gone, and nil otherwise.
+-func (p *Proxy) localArtifactMiss(versionPURL, filename string) error {
+-	record, err := p.DB.GetArtifact(versionPURL, filename)
+-	if err != nil {
+-		return fmt.Errorf("checking artifact source: %w", err)
++// when it was pushed and its stored object is gone, and nil otherwise. It
++// goes by what a lookup found, and looks the artifact up again when found
++// is nil.
++func (p *Proxy) localArtifactMiss(found *database.FoundArtifact, pkgPURL, versionPURL, filename string) error {
++	if found == nil {
++		var err error
++		if found, err = p.DB.FindArtifact(pkgPURL, versionPURL, filename); err != nil {
++			return fmt.Errorf("checking artifact source: %w", err)
++		}
+ 	}
++	record := found.Record
+ 	if record == nil || record.Source != database.SourceLocal {
+ 		return nil
+ 	}
+@@ -519,37 +525,41 @@ func (p *Proxy) localArtifactMiss(versionPURL, filename string) error {
+ 	return fmt.Errorf("%w: %s %s", ErrHostedArtifactMissing, versionPURL, filename)
+ }
+ 
+-// lookupCache looks up an artifact in the cache. Returns nil if not cached.
+-func (p *Proxy) lookupCache(ctx context.Context, pkgPURL, versionPURL, filename string) (*CacheResult, error) {
++// lookupCache looks up an artifact in the cache. Returns nil if not cached,
++// and then what the lookup found, as readStored does.
++func (p *Proxy) lookupCache(ctx context.Context, pkgPURL, versionPURL, filename string) (*CacheResult, *database.FoundArtifact, error) {
+ 	if err := p.denial(versionPURL); err != nil {
+-		return nil, err
++		return nil, nil, err
+ 	}
+ 	if p.StreamArtifacts {
+-		return nil, nil
++		return nil, nil, nil
+ 	}
+-	if cached, err := p.readStored(ctx, pkgPURL, versionPURL, filename); err != nil || cached != nil {
+-		return cached, err
++	cached, found, err := p.readStored(ctx, pkgPURL, versionPURL, filename)
++	if err != nil || cached != nil {
++		return cached, nil, err
+ 	}
+ 	if moved, err := p.rekeyLegacyGoArtifact(pkgPURL, versionPURL, filename); err != nil || !moved {
+-		return nil, err
++		return nil, found, err
+ 	}
+ 	return p.readStored(ctx, pkgPURL, versionPURL, filename)
+ }
+ 
+ // readStored opens the stored object of an artifact, whether or not
+ // StreamArtifacts is set, and counts the hit. Returns nil if no usable object
+-// is stored.
+-func (p *Proxy) readStored(ctx context.Context, pkgPURL, versionPURL, filename string) (*CacheResult, error) {
+-	a, err := p.findStored(pkgPURL, versionPURL, filename)
++// is stored, and then what the lookup found when the record had no object.
++// When it had one that couldn't be served, what was found is nil, as
++// serving it may have discarded the record.
++func (p *Proxy) readStored(ctx context.Context, pkgPURL, versionPURL, filename string) (*CacheResult, *database.FoundArtifact, error) {
++	a, found, err := p.findStored(pkgPURL, versionPURL, filename)
+ 	if err != nil || a == nil {
+-		return nil, err
++		return nil, found, err
+ 	}
+ 	result, err := p.Open(ctx, a)
+ 	if err != nil || result == nil {
+-		return nil, err
++		return nil, nil, err
+ 	}
+ 	p.recordCacheHit(ctx, a.ecosystem, versionPURL, filename)
+-	return result, nil
++	return result, nil, nil
+ }
+ 
+ // recordCacheHit counts a cache hit. A mirror run's read leaves the
+@@ -733,7 +743,7 @@ func (p *Proxy) storeArtifact(ctx context.Context, ecosystem, name, version, fil
+ 		}
+ 		// Continue anyway - we have the file. Queue it for deletion in case
+ 		// no record points at it; the queue skips it while one does.
+-		if qErr := p.DB.QueuePendingDelete(storagePath); qErr != nil && !p.recordedAt(versionPURL, filename, storagePath) {
++		if qErr := p.DB.QueuePendingDelete(storagePath); qErr != nil && !p.recordedAt(pkgPURL, versionPURL, filename, storagePath) {
+ 			p.Logger.Warn("failed to queue unrecorded artifact for deletion, deleting it once served",
+ 				"path", storagePath, "error", qErr)
+ 			return sharedArtifact, storagePath, errUnrecorded
+@@ -750,9 +760,13 @@ func (p *Proxy) storeArtifact(ctx context.Context, ecosystem, name, version, fil
+ // recordedAt reports whether the artifact's record points at storagePath. A
+ // commit can apply and still report an error, so storeArtifact checks before
+ // treating an object as unrecorded. A failed lookup counts as not recorded.
+-func (p *Proxy) recordedAt(versionPURL, filename, storagePath string) bool {
+-	a, err := p.DB.GetArtifact(versionPURL, filename)
+-	return err == nil && a != nil && a.StoragePath.Valid && a.StoragePath.String == storagePath
++func (p *Proxy) recordedAt(pkgPURL, versionPURL, filename, storagePath string) bool {
++	found, err := p.DB.FindArtifact(pkgPURL, versionPURL, filename)
++	if err != nil || found.Record == nil {
++		return false
++	}
++	a := found.Record
++	return a.StoragePath.Valid && a.StoragePath.String == storagePath
+ }
+ 
+ // errUnrecorded comes back from storeArtifact together with a usable artifact
+@@ -821,10 +835,11 @@ func artifactCoalesceKey(versionPURL, filename, downloadURL, upstreamHash, decla
+ // record keeps that caller from fetching it a second time. A lookup error is
+ // reported as a miss, which costs a redundant fetch rather than a failure.
+ func (p *Proxy) cachedArtifactRecord(pkgPURL, versionPURL, filename, upstreamHash string) (artifacts.Artifact, string, bool) {
+-	record, err := p.DB.GetCachedArtifact(pkgPURL, versionPURL, filename)
+-	if err != nil || record == nil {
++	found, err := p.DB.FindArtifact(pkgPURL, versionPURL, filename)
++	if err != nil || found.Cached == nil {
+ 		return artifacts.Artifact{}, "", false
+ 	}
++	record := found.Cached
+ 	if !artifactHashMatches(record.Artifact.Digest.Encoded(), upstreamHash) {
+ 		return artifacts.Artifact{}, "", false
+ 	}
+@@ -2516,15 +2531,15 @@ func (p *Proxy) proxyMetadataStream(w http.ResponseWriter, r *http.Request, upst
+ // cacheFilenameKeepingLegacy returns legacy when an artifact recorded under
+ // it was fetched from downloadURL, and filename otherwise.
+ func (p *Proxy) cacheFilenameKeepingLegacy(ecosystem, name, version, filename, legacy, downloadURL string) (string, error) {
+-	_, versionPURL, err := packagePURLStrings(ecosystem, name, version)
++	pkgPURL, versionPURL, err := packagePURLStrings(ecosystem, name, version)
+ 	if err != nil {
+ 		return "", err
+ 	}
+-	record, err := p.DB.GetArtifact(versionPURL, legacy)
++	found, err := p.DB.FindArtifact(pkgPURL, versionPURL, legacy)
+ 	if err != nil {
+ 		return "", fmt.Errorf("checking artifact cache: %w", err)
+ 	}
+-	if record != nil && record.UpstreamURL == downloadURL {
++	if found.Record != nil && found.Record.UpstreamURL == downloadURL {
+ 		return legacy, nil
+ 	}
+ 	return filename, nil
+@@ -2664,12 +2679,13 @@ func (p *Proxy) refetchArtifactFromURL(ctx context.Context, ecosystem, name, ver
+ // upstreamHash, queueing its object for deletion. It runs under the coalescing
+ // key, after the recheck, so an entry a previous fetch refreshed is kept.
+ func (p *Proxy) discardStaleArtifact(pkgPURL, versionPURL, filename, upstreamHash string) {
+-	record, err := p.DB.GetCachedArtifact(pkgPURL, versionPURL, filename)
++	found, err := p.DB.FindArtifact(pkgPURL, versionPURL, filename)
+ 	if err != nil {
+ 		p.Logger.Warn("failed to read cache record before refetch",
+ 			"purl", versionPURL, "filename", filename, "error", err)
+ 		return
+ 	}
++	record := found.Cached
+ 	if record == nil || artifactHashMatches(record.Artifact.Digest.Encoded(), upstreamHash) {
+ 		return
+ 	}
+diff --git a/internal/handler/hosted.go b/internal/handler/hosted.go
+index df6947e..55ab4e4 100644
+--- a/internal/handler/hosted.go
++++ b/internal/handler/hosted.go
+@@ -258,7 +258,7 @@ func (p *Proxy) PushLocalArtifact(ctx context.Context, ecosystem string, target
+ // refused too. A cached upstream copy is fine to replace. Recording the push
+ // checks again atomically, for concurrent pushes.
+ func (p *Proxy) CheckPush(ecosystem string, target HostedTarget) error {
+-	_, versionPURL, err := packagePURLStrings(ecosystem, target.Name, target.Version)
++	pkgPURL, versionPURL, err := packagePURLStrings(ecosystem, target.Name, target.Version)
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -267,12 +267,12 @@ func (p *Proxy) CheckPush(ecosystem string, target HostedTarget) error {
+ 	}
+ 	var existing []database.Artifact
+ 	if hostedEcosystems[ecosystem].multiFile() {
+-		record, err := p.DB.GetArtifact(versionPURL, target.Filename)
++		found, err := p.DB.FindArtifact(pkgPURL, versionPURL, target.Filename)
+ 		if err != nil {
+ 			return fmt.Errorf("checking existing artifact: %w", err)
+ 		}
+-		if record != nil {
+-			existing = append(existing, *record)
++		if found.Record != nil {
++			existing = append(existing, *found.Record)
+ 		}
+ 	} else if existing, err = p.DB.GetArtifactsByVersionPURL(versionPURL); err != nil {
+ 		return fmt.Errorf("checking existing artifacts: %w", err)
+@@ -481,19 +481,19 @@ func (p *Proxy) GetLocalArtifact(ctx context.Context, ecosystem, name, version,
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	record, err := p.DB.GetArtifact(versionPURL, filename)
++	found, err := p.DB.FindArtifact(pkgPURL, versionPURL, filename)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("checking artifact source: %w", err)
+ 	}
+-	if record == nil || record.Source != database.SourceLocal {
++	if found.Record == nil || found.Record.Source != database.SourceLocal {
+ 		return nil, nil
+ 	}
+ 	if err := p.denial(versionPURL); err != nil {
+ 		return nil, err
+ 	}
+-	result, err := p.readStored(ctx, pkgPURL, versionPURL, filename)
++	result, found, err := p.readStored(ctx, pkgPURL, versionPURL, filename)
+ 	if err != nil || result != nil {
+ 		return result, err
+ 	}
+-	return nil, p.localArtifactMiss(versionPURL, filename)
++	return nil, p.localArtifactMiss(found, pkgPURL, versionPURL, filename)
+ }
+diff --git a/internal/handler/hosted_test.go b/internal/handler/hosted_test.go
+index 07e256a..6660415 100644
+--- a/internal/handler/hosted_test.go
++++ b/internal/handler/hosted_test.go
+@@ -405,6 +405,15 @@ func TestPushedArtifactIsNeverReplacedFromUpstream(t *testing.T) {
+ 					t.Fatalf("DiscardArtifact: %v", err)
+ 				}
+ 			}},
++		// The lookup itself discards the record here, so the miss has to
++		// read it again rather than go by what the lookup found.
++		{name: "record discarded by the lookup", wantErr: ErrHostedArtifactMissing,
++			damage: func(t *testing.T, proxy *Proxy) {
++				if _, err := proxy.DB.Exec(proxy.DB.Rebind(`UPDATE artifacts SET content_hash = 'not hex'
++					WHERE version_purl = ? AND filename = ?`), versionPURL, filename); err != nil {
++					t.Fatalf("damaging the content hash: %v", err)
++				}
++			}},
+ 	}
+ 	for _, tt := range tests {
+ 		t.Run(tt.name, func(t *testing.T) {
+diff --git a/internal/handler/npm_integrity_test.go b/internal/handler/npm_integrity_test.go
+index 2c14614..73f83fb 100644
+--- a/internal/handler/npm_integrity_test.go
++++ b/internal/handler/npm_integrity_test.go
+@@ -77,7 +77,7 @@ func TestNPMDownloadRecordsDeclaredIntegrity(t *testing.T) {
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+-	record, err := proxy.DB.GetCachedArtifact(pkgPURL, versionPURL, "leftpad-1.0.0.tgz")
++	record, err := cachedArtifact(proxy.DB, pkgPURL, versionPURL, "leftpad-1.0.0.tgz")
+ 	if err != nil || record == nil {
+ 		t.Fatalf("cache record = %v, %v", record, err)
+ 	}
+diff --git a/internal/handler/npm_refresh_test.go b/internal/handler/npm_refresh_test.go
+index 4e2f18a..193bc5e 100644
+--- a/internal/handler/npm_refresh_test.go
++++ b/internal/handler/npm_refresh_test.go
+@@ -72,7 +72,7 @@ func TestNPMUnknownVersionRefreshesPackument(t *testing.T) {
+ 		t.Fatalf("did not use refreshed tarball URL: %s", fetcher.fetchedURL)
+ 	}
+ 	pkg, ver, _ := packagePURLStrings("npm", "leftpad", "2.0.0")
+-	record, err := p.DB.GetCachedArtifact(pkg, ver, "leftpad-2.0.0.tgz")
++	record, err := cachedArtifact(p.DB, pkg, ver, "leftpad-2.0.0.tgz")
+ 	if err != nil || record == nil || record.Integrity.String != sha512SRI(npmIntegrityTarball) {
+ 		t.Fatalf("wrong recorded integrity: %v %v", record, err)
+ 	}
+diff --git a/internal/handler/pub.go b/internal/handler/pub.go
+index 7dee7f7..89d0292 100644
+--- a/internal/handler/pub.go
++++ b/internal/handler/pub.go
+@@ -123,16 +123,17 @@ func (h *PubHandler) handleDownload(w http.ResponseWriter, r *http.Request) {
+ // without the archive suffix. Proxy versions before the suffix check cached
+ // pub.dev's HTML version page under the archive's name that way.
+ func (h *PubHandler) discardVersionPage(name, version, filename string) {
+-	_, versionPURL, err := packagePURLStrings("pub", name, version)
++	pkgPURL, versionPURL, err := packagePURLStrings("pub", name, version)
+ 	if err != nil {
+ 		return
+ 	}
+-	record, err := h.proxy.DB.GetArtifact(versionPURL, filename)
++	found, err := h.proxy.DB.FindArtifact(pkgPURL, versionPURL, filename)
+ 	if err != nil {
+ 		h.proxy.Logger.Warn("failed to read pub cache record",
+ 			"purl", versionPURL, "filename", filename, "error", err)
+ 		return
+ 	}
++	record := found.Record
+ 	if record == nil || !record.StoragePath.Valid || record.Source == database.SourceLocal ||
+ 		strings.HasSuffix(record.UpstreamURL, pubArchiveExt) {
+ 		return
+diff --git a/internal/handler/scan_test.go b/internal/handler/scan_test.go
+index 7f3fec6..7e96298 100644
+--- a/internal/handler/scan_test.go
++++ b/internal/handler/scan_test.go
+@@ -76,10 +76,10 @@ func TestStreamAcquire_ScanAllowed(t *testing.T) {
+ 		t.Errorf("body = %q, want %q", body, "clean content")
+ 	}
+ 
+-	cached, err := db.GetCachedArtifact(
++	cached, err := cachedArtifact(db,
+ 		purl.MakePURLString("npm", "leftpad", ""), purl.MakePURLString("npm", "leftpad", "1.0.0"), "leftpad-1.0.0.tgz")
+ 	if err != nil {
+-		t.Fatalf("GetCachedArtifact() error: %v", err)
++		t.Fatalf("FindArtifact() error: %v", err)
+ 	}
+ 	if cached == nil {
+ 		t.Error("expected allowed artifact to be committed to the cache database")
+@@ -112,10 +112,10 @@ func TestStreamAcquire_ScanBlocked(t *testing.T) {
+ 		t.Errorf("error %q does not include scanner reason", err.Error())
+ 	}
+ 
+-	cached, err := db.GetCachedArtifact(
++	cached, err := cachedArtifact(db,
+ 		purl.MakePURLString("npm", "evilpkg", ""), purl.MakePURLString("npm", "evilpkg", "1.0.0"), "evilpkg-1.0.0.tgz")
+ 	if err != nil {
+-		t.Fatalf("GetCachedArtifact() error: %v", err)
++		t.Fatalf("FindArtifact() error: %v", err)
+ 	}
+ 	if cached != nil {
+ 		t.Error("blocked artifact must never be committed to the cache database")
+@@ -158,7 +158,7 @@ func TestStreamAcquire_BlockedDeleteSurvivesClientDisconnect(t *testing.T) {
+ 		t.Errorf("error = %v, want wrapped ErrArtifactBlocked", err)
+ 	}
+ 
+-	cached, _ := db.GetCachedArtifact(
++	cached, _ := cachedArtifact(db,
+ 		purl.MakePURLString("npm", "evilpkg", ""), purl.MakePURLString("npm", "evilpkg", "1.0.0"), "evilpkg-1.0.0.tgz")
+ 	if cached != nil {
+ 		t.Error("blocked artifact must never be committed to the cache database")
+@@ -199,7 +199,7 @@ func TestStreamAcquire_ScanErrorFailClosed(t *testing.T) {
+ 		t.Errorf("error %q does not use the generic infra-failure message", err.Error())
+ 	}
+ 
+-	cached, _ := db.GetCachedArtifact(
++	cached, _ := cachedArtifact(db,
+ 		purl.MakePURLString("npm", "flaky", ""), purl.MakePURLString("npm", "flaky", "1.0.0"), "flaky-1.0.0.tgz")
+ 	if cached != nil {
+ 		t.Error("artifact must not be committed when scanning fails fail-closed")
+@@ -232,10 +232,10 @@ func TestStreamAcquire_ScanErrorFailOpen(t *testing.T) {
+ 	}
+ 	defer func() { _ = result.Reader.Close() }()
+ 
+-	cached, err := db.GetCachedArtifact(
++	cached, err := cachedArtifact(db,
+ 		purl.MakePURLString("npm", "flaky", ""), purl.MakePURLString("npm", "flaky", "1.0.0"), "flaky-1.0.0.tgz")
+ 	if err != nil {
+-		t.Fatalf("GetCachedArtifact() error: %v", err)
++		t.Fatalf("FindArtifact() error: %v", err)
+ 	}
+ 	if cached == nil {
+ 		t.Error("expected artifact to be committed to the cache when scanning fails fail-open")
+@@ -283,10 +283,10 @@ func TestStreamAcquire_ScanSurvivesClientDisconnect(t *testing.T) {
+ 		t.Errorf("StreamAcquire returned after %v, want it to wait out the full scan (%v) despite client cancellation", elapsed, scanDelay)
+ 	}
+ 
+-	cached, err := db.GetCachedArtifact(
++	cached, err := cachedArtifact(db,
+ 		purl.MakePURLString("npm", "leftpad", ""), purl.MakePURLString("npm", "leftpad", "1.0.0"), "leftpad-1.0.0.tgz")
+ 	if err != nil {
+-		t.Fatalf("GetCachedArtifact() error: %v", err)
++		t.Fatalf("FindArtifact() error: %v", err)
+ 	}
+ 	if cached == nil {
+ 		t.Error("expected artifact to be committed to the cache; a client disconnect must not cause a false block")
+@@ -313,10 +313,10 @@ func TestStreamAcquire_ScanDisabledIsNoOp(t *testing.T) {
+ 	}
+ 	defer func() { _ = result.Reader.Close() }()
+ 
+-	cached, err := db.GetCachedArtifact(
++	cached, err := cachedArtifact(db,
+ 		purl.MakePURLString("npm", "plainpkg", ""), purl.MakePURLString("npm", "plainpkg", "1.0.0"), "plainpkg-1.0.0.tgz")
+ 	if err != nil {
+-		t.Fatalf("GetCachedArtifact() error: %v", err)
++		t.Fatalf("FindArtifact() error: %v", err)
+ 	}
+ 	if cached == nil {
+ 		t.Error("expected artifact to be cached when scanning is disabled")
+diff --git a/internal/handler/stale_cache_test.go b/internal/handler/stale_cache_test.go
+index fc66a89..7b6ad6d 100644
+--- a/internal/handler/stale_cache_test.go
++++ b/internal/handler/stale_cache_test.go
+@@ -35,7 +35,7 @@ func seedCachedArtifact(t *testing.T, proxy *Proxy, store *mockStorage, content
+ // cachedDigest reports the digest the cache record holds, or "" without one.
+ func cachedDigest(t *testing.T, proxy *Proxy) string {
+ 	t.Helper()
+-	record, err := proxy.DB.GetCachedArtifact(stalePkgPURL, staleVersionPURL, staleFilename)
++	record, err := cachedArtifact(proxy.DB, stalePkgPURL, staleVersionPURL, staleFilename)
+ 	if err != nil {
+ 		t.Fatalf("reading cache record: %v", err)
+ 	}
+diff --git a/internal/handler/stream_artifacts_test.go b/internal/handler/stream_artifacts_test.go
+index 737bb87..9f46b2f 100644
+--- a/internal/handler/stream_artifacts_test.go
++++ b/internal/handler/stream_artifacts_test.go
+@@ -65,9 +65,9 @@ func TestStreamArtifactsFromURLStreamsWithoutStoring(t *testing.T) {
+ 	if len(store.files) != 0 {
+ 		t.Errorf("streaming stored %d files, want none", len(store.files))
+ 	}
+-	cached, err := proxy.DB.GetCachedArtifact("pkg:pypi/newpkg", "pkg:pypi/newpkg@1.0.0", "newpkg-1.0.0.tar.gz")
++	cached, err := cachedArtifact(proxy.DB, "pkg:pypi/newpkg", "pkg:pypi/newpkg@1.0.0", "newpkg-1.0.0.tar.gz")
+ 	if err != nil {
+-		t.Fatalf("GetCachedArtifact: %v", err)
++		t.Fatalf("FindArtifact: %v", err)
+ 	}
+ 	if cached != nil {
+ 		t.Error("streaming recorded the artifact in the cache database")
+diff --git a/internal/handler/swift_test.go b/internal/handler/swift_test.go
+index 7264147..88ef62d 100644
+--- a/internal/handler/swift_test.go
++++ b/internal/handler/swift_test.go
+@@ -269,7 +269,7 @@ func TestSwiftSourceArchiveRejectsChecksumMismatch(t *testing.T) {
+ 		t.Errorf("mismatched archive remained in storage: %v", store.files)
+ 	}
+ 	packagePURL, versionPURL := packageurl.MakeCacheStrings("swift", "apple/example", "1.2.3")
+-	cached, err := db.GetCachedArtifact(packagePURL, versionPURL, "example-1.2.3.zip")
++	cached, err := cachedArtifact(db, packagePURL, versionPURL, "example-1.2.3.zip")
+ 	if err != nil {
+ 		t.Fatalf("checking cache: %v", err)
+ 	}
+@@ -385,7 +385,7 @@ func TestSwiftSourceArchiveHeadLeavesStaleCacheForTheFetch(t *testing.T) {
+ 	if len(store.files) != 1 {
+ 		t.Errorf("HEAD must leave the stale archive in storage, got %v", store.files)
+ 	}
+-	if rec, _ := db.GetCachedArtifact(packagePURL, versionPURL, "example-1.2.3.zip"); rec == nil {
++	if rec, _ := cachedArtifact(db, packagePURL, versionPURL, "example-1.2.3.zip"); rec == nil {
+ 		t.Error("HEAD must leave the stale cache record in place")
+ 	}
+ 
+@@ -398,7 +398,7 @@ func TestSwiftSourceArchiveHeadLeavesStaleCacheForTheFetch(t *testing.T) {
+ 	if w.Body.String() != "upstream archive" {
+ 		t.Errorf("GET body = %q, want the refreshed archive", w.Body.String())
+ 	}
+-	rec, _ := db.GetCachedArtifact(packagePURL, versionPURL, "example-1.2.3.zip")
++	rec, _ := cachedArtifact(db, packagePURL, versionPURL, "example-1.2.3.zip")
+ 	if rec == nil || rec.Artifact.Digest.Encoded() != hex.EncodeToString(upstreamChecksum[:]) {
+ 		t.Errorf("cache record after GET = %+v, want the upstream checksum", rec)
+ 	}
+diff --git a/internal/handler/unrecorded_test.go b/internal/handler/unrecorded_test.go
+index 7fac786..be6449f 100644
+--- a/internal/handler/unrecorded_test.go
++++ b/internal/handler/unrecorded_test.go
+@@ -328,17 +328,17 @@ func TestRecordedAt(t *testing.T) {
+ 	seedPackage(t, db, store, "npm", "kept", "1.0.0", "kept-1.0.0.tgz", "content")
+ 	path := recordedStoragePath(t, db, "pkg:npm/kept@1.0.0", "kept-1.0.0.tgz")
+ 
+-	if !proxy.recordedAt("pkg:npm/kept@1.0.0", "kept-1.0.0.tgz", path) {
++	if !proxy.recordedAt("pkg:npm/kept", "pkg:npm/kept@1.0.0", "kept-1.0.0.tgz", path) {
+ 		t.Error("record pointing at the path not seen")
+ 	}
+-	if proxy.recordedAt("pkg:npm/kept@1.0.0", "kept-1.0.0.tgz", "other/path.tgz") {
++	if proxy.recordedAt("pkg:npm/kept", "pkg:npm/kept@1.0.0", "kept-1.0.0.tgz", "other/path.tgz") {
+ 		t.Error("record pointing elsewhere taken as recorded")
+ 	}
+-	if proxy.recordedAt("pkg:npm/none@1.0.0", "none-1.0.0.tgz", path) {
++	if proxy.recordedAt("pkg:npm/none", "pkg:npm/none@1.0.0", "none-1.0.0.tgz", path) {
+ 		t.Error("missing record taken as recorded")
+ 	}
+ 	_ = db.Close()
+-	if proxy.recordedAt("pkg:npm/kept@1.0.0", "kept-1.0.0.tgz", path) {
++	if proxy.recordedAt("pkg:npm/kept", "pkg:npm/kept@1.0.0", "kept-1.0.0.tgz", path) {
+ 		t.Error("failed lookup taken as recorded")
+ 	}
+ }
+-- 
+2.43.0
+
