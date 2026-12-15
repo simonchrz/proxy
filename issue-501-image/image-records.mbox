@@ -1,0 +1,377 @@
+From fef6ef868ba390fa2ede39968e4a88ea241ff950 Mon Sep 17 00:00:00 2001
+From: Simon Chrzanowski <simonch@gmx.de>
+Date: Tue, 15 Dec 2026 16:55:43 +0000
+Subject: [PATCH] Note image tags and manifests in the database
+
+Recording a served manifest, the container handler read the tag, read
+the references of the manifest the tag pointed at, and then chose
+between TouchImageTag and RecordImageTag, and it read a manifest's
+record before deciding whether RecordImageManifest had anything to
+write. The rules behind those reads, that a later sighting moves a tag,
+that a platform manifest of the tagged index keeps the index, and that a
+manifest served again from the cache doesn't take the one writer SQLite
+has, sat in the handler.
+
+NoteImageTag and NoteImageManifest take what was served and apply those
+rules in internal/database, so the handler makes one call for each.
+ImageTag, TouchImageTag and ImageManifestRefs become unexported. The
+handler now always reads a manifest's references from its body; the
+record keeps references it already has.
+
+Part of step 3 of #501.
+---
+ internal/database/image_manifests.go      | 24 ++++++++-
+ internal/database/image_manifests_test.go | 41 ++++++++++++++++
+ internal/database/image_tags.go           | 35 ++++++++++++--
+ internal/database/image_tags_test.go      | 59 +++++++++++++++++++----
+ internal/handler/container_image_refs.go  | 25 ++--------
+ internal/handler/container_image_tags.go  | 30 +-----------
+ 6 files changed, 151 insertions(+), 63 deletions(-)
+
+diff --git a/internal/database/image_manifests.go b/internal/database/image_manifests.go
+index 71c1c5a..841cdb1 100644
+--- a/internal/database/image_manifests.go
++++ b/internal/database/image_manifests.go
+@@ -63,6 +63,26 @@ func (r imageManifestRow) refs() []string {
+ 	return strings.Fields(r.Refs)
+ }
+ 
++// NoteImageManifest records a manifest served for a repository, as
++// RecordImageManifest does, but writes only when that changes the record:
++// when m.TaggedAt is later than the recorded tag time, or the manifest's
++// references are not known yet and m has them. A manifest served again
++// from the cache leaves the one writer SQLite has alone.
++func (db *DB) NoteImageManifest(m ImageManifest) error {
++	tagged, _, hasRefs, err := db.ImageManifestState(m.PackagePURL, m.Digest)
++	if err != nil {
++		return fmt.Errorf("reading image manifest record: %w", err)
++	}
++	if hasRefs {
++		m.Refs = nil
++	}
++	// Tag times are stored in milliseconds.
++	if m.TaggedAt.UnixMilli() <= tagged.UnixMilli() && len(m.Refs) == 0 {
++		return nil
++	}
++	return db.RecordImageManifest(m)
++}
++
+ // RecordImageManifest stores a manifest's references. For one recorded
+ // before it moves the tag time forward, and fills in the references if none
+ // were known: a tag seen through a HEAD is recorded before its manifest is
+@@ -209,9 +229,9 @@ func (db *DB) PruneImageManifests(packagePURL string, n int, before time.Time) e
+ 	return tx.Commit()
+ }
+ 
+-// ImageManifestRefs returns the digests a recorded manifest of a repository
++// imageManifestRefs returns the digests a recorded manifest of a repository
+ // references, or none for one that is not recorded.
+-func (db *DB) ImageManifestRefs(packagePURL, digest string) ([]string, error) {
++func (db *DB) imageManifestRefs(packagePURL, digest string) ([]string, error) {
+ 	var row imageManifestRow
+ 	err := db.Get(&row, db.Rebind(`
+ 		SELECT digest, refs FROM image_manifests WHERE package_purl = ? AND digest = ?
+diff --git a/internal/database/image_manifests_test.go b/internal/database/image_manifests_test.go
+index 6d27ef9..716e625 100644
+--- a/internal/database/image_manifests_test.go
++++ b/internal/database/image_manifests_test.go
+@@ -250,3 +250,44 @@ func TestImageManifestRepositories(t *testing.T) {
+ 		}
+ 	})
+ }
++
++// NoteImageManifest fills in references that were not known, moves the tag
++// time forward, and keeps references already recorded.
++func TestNoteImageManifest(t *testing.T) {
++	runWithBothDatabases(t, func(t *testing.T, db *DB) {
++		const repo, digest = "pkg:oci/library/alpine", "sha256:manifest"
++		now := time.Now().Truncate(time.Millisecond)
++		note := func(m ImageManifest) {
++			t.Helper()
++			m.PackagePURL, m.Digest = repo, digest
++			if err := db.NoteImageManifest(m); err != nil {
++				t.Fatalf("NoteImageManifest(%+v): %v", m, err)
++			}
++		}
++		want := func(refs []string, tagged time.Time) {
++			t.Helper()
++			gotTagged, recorded, hasRefs, err := db.ImageManifestState(repo, digest)
++			gotRefs, refsErr := db.imageManifestRefs(repo, digest)
++			if err != nil || refsErr != nil || !recorded || hasRefs != (len(refs) > 0) ||
++				!gotTagged.Equal(tagged) || !slices.Equal(gotRefs, refs) {
++				t.Errorf("record = %v, %v, %v, %v, %v; want %v tagged at %v", gotRefs, gotTagged, recorded, err, refsErr, refs, tagged)
++			}
++		}
++
++		// A tag seen through a HEAD, without a body to read references from.
++		note(ImageManifest{TaggedAt: now.Add(-time.Hour)})
++		want(nil, now.Add(-time.Hour))
++
++		// The pull by digest fills them in and leaves the tag time.
++		note(ImageManifest{Refs: []string{"sha256:config", "sha256:layer"}})
++		want([]string{"sha256:config", "sha256:layer"}, now.Add(-time.Hour))
++
++		// A later tag moves the time; recorded references stay.
++		note(ImageManifest{Refs: []string{"sha256:else"}, TaggedAt: now})
++		want([]string{"sha256:config", "sha256:layer"}, now)
++
++		// An older tag changes nothing.
++		note(ImageManifest{TaggedAt: now.Add(-time.Minute)})
++		want([]string{"sha256:config", "sha256:layer"}, now)
++	})
++}
+diff --git a/internal/database/image_tags.go b/internal/database/image_tags.go
+index e0d55d3..9477691 100644
+--- a/internal/database/image_tags.go
++++ b/internal/database/image_tags.go
+@@ -3,6 +3,8 @@ package database
+ import (
+ 	"database/sql"
+ 	"errors"
++	"fmt"
++	"slices"
+ 	"time"
+ )
+ 
+@@ -21,6 +23,31 @@ type imageTagRow struct {
+ 	SeenAt int64  `db:"seen_at"`
+ }
+ 
++// NoteImageTag records that the upstream confirmed at seenAt that a tag of a
++// repository points at digest. It writes only when seenAt is later than the
++// stored sighting, so a fresh cache hit repeating it doesn't take the one
++// writer SQLite has. A tag pointing at an index whose recorded references
++// include digest keeps the index and only moves its time on: that is one
++// platform's manifest of the index, served to a client that accepts no
++// index, so the same image seen another way. Times are stored in
++// milliseconds.
++func (db *DB) NoteImageTag(packagePURL, tag, digest string, seenAt time.Time) error {
++	stored, known, err := db.imageTag(packagePURL, tag)
++	if err != nil {
++		return fmt.Errorf("reading image tag: %w", err)
++	}
++	if known && seenAt.UnixMilli() <= stored.SeenAt.UnixMilli() {
++		return nil
++	}
++	if known && stored.Digest != digest {
++		// A failed read counts as not referenced, and the tag moves.
++		if refs, err := db.imageManifestRefs(packagePURL, stored.Digest); err == nil && slices.Contains(refs, digest) {
++			return db.touchImageTag(packagePURL, tag, seenAt)
++		}
++	}
++	return db.RecordImageTag(packagePURL, tag, digest, seenAt)
++}
++
+ // RecordImageTag stores that a tag of a repository pointed at digest at the
+ // given time. An older sighting than the stored one changes nothing.
+ func (db *DB) RecordImageTag(packagePURL, tag, digest string, seenAt time.Time) error {
+@@ -32,8 +59,8 @@ func (db *DB) RecordImageTag(packagePURL, tag, digest string, seenAt time.Time)
+ 	return err
+ }
+ 
+-// ImageTag returns a tag of a repository as stored, and whether there is one.
+-func (db *DB) ImageTag(packagePURL, tag string) (ImageTag, bool, error) {
++// imageTag returns a tag of a repository as stored, and whether there is one.
++func (db *DB) imageTag(packagePURL, tag string) (ImageTag, bool, error) {
+ 	var row imageTagRow
+ 	err := db.Get(&row, db.Rebind(`
+ 		SELECT tag, digest, seen_at FROM image_tags WHERE package_purl = ? AND tag = ?
+@@ -47,9 +74,9 @@ func (db *DB) ImageTag(packagePURL, tag string) (ImageTag, bool, error) {
+ 	return ImageTag{Tag: row.Tag, Digest: row.Digest, SeenAt: time.UnixMilli(row.SeenAt)}, true, nil
+ }
+ 
+-// TouchImageTag moves the time a tag was last seen forward and leaves its
++// touchImageTag moves the time a tag was last seen forward and leaves its
+ // digest.
+-func (db *DB) TouchImageTag(packagePURL, tag string, seenAt time.Time) error {
++func (db *DB) touchImageTag(packagePURL, tag string, seenAt time.Time) error {
+ 	_, err := db.Exec(db.Rebind(`
+ 		UPDATE image_tags SET seen_at = ? WHERE package_purl = ? AND tag = ? AND seen_at < ?
+ 	`), seenAt.UnixMilli(), packagePURL, tag, seenAt.UnixMilli())
+diff --git a/internal/database/image_tags_test.go b/internal/database/image_tags_test.go
+index 5c8550d..b960edb 100644
+--- a/internal/database/image_tags_test.go
++++ b/internal/database/image_tags_test.go
+@@ -215,14 +215,14 @@ func TestImageTag(t *testing.T) {
+ 	runWithBothDatabases(t, func(t *testing.T, db *DB) {
+ 		now := time.Now().Truncate(time.Millisecond)
+ 		recordTag(t, db, testTagRepo, "latest", "sha256:a", now)
+-		tag, ok, err := db.ImageTag(testTagRepo, "latest")
++		tag, ok, err := db.imageTag(testTagRepo, "latest")
+ 		if err != nil || !ok || tag.Digest != "sha256:a" || !tag.SeenAt.Equal(now) {
+ 			t.Errorf("ImageTag(latest) = %+v, %v, %v; want sha256:a at %v", tag, ok, err, now)
+ 		}
+-		if _, ok, err := db.ImageTag(testTagRepo, "missing"); err != nil || ok {
++		if _, ok, err := db.imageTag(testTagRepo, "missing"); err != nil || ok {
+ 			t.Errorf("ImageTag(missing) ok = %v, %v; want false", ok, err)
+ 		}
+-		if _, ok, err := db.ImageTag("pkg:oci/library/alpine", "latest"); err != nil || ok {
++		if _, ok, err := db.imageTag("pkg:oci/library/alpine", "latest"); err != nil || ok {
+ 			t.Errorf("ImageTag in another repository ok = %v, %v; want false", ok, err)
+ 		}
+ 	})
+@@ -233,13 +233,13 @@ func TestTouchImageTag(t *testing.T) {
+ 	runWithBothDatabases(t, func(t *testing.T, db *DB) {
+ 		now := time.Now().Truncate(time.Millisecond)
+ 		recordTag(t, db, testTagRepo, "latest", "sha256:a", now.Add(-time.Hour))
+-		if err := db.TouchImageTag(testTagRepo, "latest", now); err != nil {
++		if err := db.touchImageTag(testTagRepo, "latest", now); err != nil {
+ 			t.Fatal(err)
+ 		}
+-		if err := db.TouchImageTag(testTagRepo, "latest", now.Add(-2*time.Hour)); err != nil {
++		if err := db.touchImageTag(testTagRepo, "latest", now.Add(-2*time.Hour)); err != nil {
+ 			t.Fatal(err)
+ 		}
+-		tag, _, err := db.ImageTag(testTagRepo, "latest")
++		tag, _, err := db.imageTag(testTagRepo, "latest")
+ 		if err != nil || tag.Digest != "sha256:a" || !tag.SeenAt.Equal(now) {
+ 			t.Errorf("tag = %+v, %v; want sha256:a at %v", tag, err, now)
+ 		}
+@@ -250,13 +250,13 @@ func TestTouchImageTag(t *testing.T) {
+ func TestImageManifestRefs(t *testing.T) {
+ 	runWithBothDatabases(t, func(t *testing.T, db *DB) {
+ 		recordReferences(t, db, testTagRepo, "sha256:index", "sha256:amd64", "sha256:arm64")
+-		if refs, err := db.ImageManifestRefs(testTagRepo, "sha256:index"); err != nil || !slices.Equal(refs, []string{"sha256:amd64", "sha256:arm64"}) {
++		if refs, err := db.imageManifestRefs(testTagRepo, "sha256:index"); err != nil || !slices.Equal(refs, []string{"sha256:amd64", "sha256:arm64"}) {
+ 			t.Errorf("refs = %v, %v", refs, err)
+ 		}
+-		if refs, err := db.ImageManifestRefs(testTagRepo, "sha256:unknown"); err != nil || refs != nil {
++		if refs, err := db.imageManifestRefs(testTagRepo, "sha256:unknown"); err != nil || refs != nil {
+ 			t.Errorf("unknown refs = %v, %v; want none", refs, err)
+ 		}
+-		if refs, err := db.ImageManifestRefs("pkg:oci/library/alpine", "sha256:index"); err != nil || refs != nil {
++		if refs, err := db.imageManifestRefs("pkg:oci/library/alpine", "sha256:index"); err != nil || refs != nil {
+ 			t.Errorf("refs in another repository = %v, %v; want none", refs, err)
+ 		}
+ 	})
+@@ -287,3 +287,44 @@ func TestPruneImageManifestsInBatches(t *testing.T) {
+ 		}
+ 	})
+ }
++
++// NoteImageTag moves a tag to a new digest, keeps an index the new digest is
++// a platform manifest of, and ignores a sighting no later than the stored
++// one.
++func TestNoteImageTag(t *testing.T) {
++	runWithBothDatabases(t, func(t *testing.T, db *DB) {
++		now := time.Now().Truncate(time.Millisecond)
++		note := func(digest string, seen time.Time) {
++			t.Helper()
++			if err := db.NoteImageTag(testTagRepo, "latest", digest, seen); err != nil {
++				t.Fatalf("NoteImageTag(%s): %v", digest, err)
++			}
++		}
++		want := func(digest string, seen time.Time) {
++			t.Helper()
++			tag, ok, err := db.imageTag(testTagRepo, "latest")
++			if err != nil || !ok || tag.Digest != digest || !tag.SeenAt.Equal(seen) {
++				t.Errorf("tag = %+v, %v, %v; want %s at %v", tag, ok, err, digest, seen)
++			}
++		}
++		if err := db.RecordImageManifest(ImageManifest{PackagePURL: testTagRepo, Digest: "sha256:index",
++			Refs: []string{"sha256:amd64", "sha256:arm64"}}); err != nil {
++			t.Fatal(err)
++		}
++
++		note("sha256:index", now.Add(-time.Hour))
++		want("sha256:index", now.Add(-time.Hour))
++
++		// A platform manifest of the index the tag points at.
++		note("sha256:amd64", now.Add(-time.Minute))
++		want("sha256:index", now.Add(-time.Minute))
++
++		// An older or equal sighting changes nothing.
++		note("sha256:other", now.Add(-time.Minute))
++		want("sha256:index", now.Add(-time.Minute))
++
++		// Another image moves the tag.
++		note("sha256:other", now)
++		want("sha256:other", now)
++	})
++}
+diff --git a/internal/handler/container_image_refs.go b/internal/handler/container_image_refs.go
+index 6547c12..1d0465c 100644
+--- a/internal/handler/container_image_refs.go
++++ b/internal/handler/container_image_refs.go
+@@ -41,26 +41,11 @@ func (h *ContainerHandler) recordImageManifest(cacheName, reference string, mani
+ 	}
+ 
+ 	packagePURL := canonicalPackagePURL("oci", cacheName)
+-	known, _, hasRefs, err := h.proxy.DB.ImageManifestState(packagePURL, digest)
+-	if err != nil {
+-		h.proxy.Logger.Warn("failed to read image manifest record", "package_purl", packagePURL, "digest", digest, "error", err)
+-		return
+-	}
+-	var refs []string
+-	if !hasRefs {
+-		// The answer to a HEAD for a manifest that is not cached has no
+-		// body to read references from. A tag seen that way is recorded
+-		// without them, and the pull of the manifest by digest that follows
+-		// fills them in.
+-		refs = imageManifestRefs(manifest.body)
+-	}
+-	// Tag times are stored in milliseconds.
+-	newerTag := tagged.UnixMilli() > known.UnixMilli()
+-	if !newerTag && len(refs) == 0 {
+-		return
+-	}
+-	record := database.ImageManifest{PackagePURL: packagePURL, Digest: digest, Refs: refs, TaggedAt: tagged}
+-	if err := h.proxy.DB.RecordImageManifest(record); err != nil {
++	// The answer to a HEAD for a manifest that is not cached has no body to
++	// read references from. A tag seen that way is recorded without them,
++	// and the pull of the manifest by digest that follows fills them in.
++	record := database.ImageManifest{PackagePURL: packagePURL, Digest: digest, Refs: imageManifestRefs(manifest.body), TaggedAt: tagged}
++	if err := h.proxy.DB.NoteImageManifest(record); err != nil {
+ 		h.proxy.Logger.Warn("failed to record image manifest", "package_purl", packagePURL, "digest", digest, "error", err)
+ 	}
+ }
+diff --git a/internal/handler/container_image_tags.go b/internal/handler/container_image_tags.go
+index 8827782..2286c1b 100644
+--- a/internal/handler/container_image_tags.go
++++ b/internal/handler/container_image_tags.go
+@@ -1,9 +1,6 @@
+ package handler
+ 
+-import (
+-	"slices"
+-	"time"
+-)
++import "time"
+ 
+ // recordImageTag notes which digest a tag of the repository pointed at when
+ // the upstream last confirmed it, for the web UI to list. A copy served stale
+@@ -18,30 +15,7 @@ func (h *ContainerHandler) recordImageTag(cacheName, reference string, manifest
+ 		seen = time.Now()
+ 	}
+ 	packagePURL := canonicalPackagePURL("oci", cacheName)
+-	stored, known, err := h.proxy.DB.ImageTag(packagePURL, reference)
+-	if err != nil {
+-		h.proxy.Logger.Warn("failed to read image tag", "package_purl", packagePURL, "tag", reference, "error", err)
+-		return
+-	}
+-	// Times are stored in milliseconds. A fresh cache hit repeats what is
+-	// stored, and the one writer SQLite has should not hold the pull up.
+-	if known && seen.UnixMilli() <= stored.SeenAt.UnixMilli() {
+-		return
+-	}
+-	if known && stored.Digest != manifest.contentDigest && h.referencedBy(packagePURL, stored.Digest, manifest.contentDigest) {
+-		// One platform's manifest of the index the tag points at, served to
+-		// a client that accepts no index: the same image seen another way.
+-		err = h.proxy.DB.TouchImageTag(packagePURL, reference, seen)
+-	} else {
+-		err = h.proxy.DB.RecordImageTag(packagePURL, reference, manifest.contentDigest, seen)
+-	}
+-	if err != nil {
++	if err := h.proxy.DB.NoteImageTag(packagePURL, reference, manifest.contentDigest, seen); err != nil {
+ 		h.proxy.Logger.Warn("failed to record image tag", "package_purl", packagePURL, "tag", reference, "error", err)
+ 	}
+ }
+-
+-// referencedBy reports whether the recorded manifest parent references digest.
+-func (h *ContainerHandler) referencedBy(packagePURL, parent, digest string) bool {
+-	refs, err := h.proxy.DB.ImageManifestRefs(packagePURL, parent)
+-	return err == nil && slices.Contains(refs, digest)
+-}
+-- 
+2.43.0
+
