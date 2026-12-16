@@ -1,0 +1,10 @@
+Log the git repositories loaded at startup
+
+load walked the cache with filepath.WalkDir and returned fs.ErrNotExist
+from the walk function, so one entry removed while walking ended the whole
+walk, and load ignored that error, leaving part of the cache unregistered
+without a word. Such an entry now ends only its own subtree. load also logs
+how many repositories it registered and their size, so a startup that finds
+fewer than expected shows up in the log.
+
+Refs #975

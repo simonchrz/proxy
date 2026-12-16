@@ -1,0 +1,5 @@
+Thanks for checking. So no symlinks, and the restart this morning loaded all 1169 repositories. That rules out my guess.
+
+What still stands: after the restart on Dec 15, the cache started without registering any repository. `apache/kafka.git` had been on disk since 07:49, and the restart was at 11:00 (`.gitcache-tmp` is cleared at each start), yet it showed 0 B. That only happens for a repository that wasn't registered at startup. I can't tell from here why that start found nothing. The startup doesn't log what it loaded, and if an entry disappears while the walk runs, the whole walk stops without an error. #981 changes both: it logs `git cache: loaded cached repositories` with count and size, and a vanished entry now skips only that entry. If you still have the journal from the Dec 15 11:00 start, or know whether it ran another version or config, that would help.
+
+On search: the search box only covers packages in the database. Git repositories aren't stored there, so `apache` finds nothing. Searching the git cache would be a separate feature, and `/ui/git` has no filter of its own yet.
