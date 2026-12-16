@@ -1,0 +1,8 @@
+Tell named repository files apart in the web UI and cache API
+
+A named repository records its files under the default upstream's version
+PURL, with its scope in the file name. The version page now lists them in
+a group per repository, and browse, compare and DELETE /api/cache take a
+repository parameter; without it they work on the default upstream's
+files. The upstreams page lists each repository's upstreams under their
+ecosystem.

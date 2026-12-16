@@ -1,0 +1,1229 @@
+diff --git a/README.md b/README.md
+index a052d36..b72c339 100644
+--- a/README.md
++++ b/README.md
+@@ -1485,7 +1485,7 @@ Registered when `cache_delete` is set. It has no authentication of its own.
+ 
+ | Endpoint | Description |
+ |----------|-------------|
+-| `DELETE /api/cache/{ecosystem}/{name}/{version}` | Delete a version's cached files, or only `?filename=` |
++| `DELETE /api/cache/{ecosystem}/{name}/{version}` | Delete a version's cached files from the default upstream or `?repository=`, or only `?filename=` |
+ | `DELETE /api/git/{upstream}/{repo}` | Delete a repository from the git cache |
+ 
+ ### Enrichment API
+@@ -1696,8 +1696,8 @@ The proxy serves a web UI under `/ui`. No separate frontend build is needed -- t
+ - **Package browser** (`/ui/packages`) -- browse all cached packages with filtering by ecosystem and sorting by hits, size, name, or vulnerability count.
+ - **Search** (`/ui/search?q=...`) -- search cached packages by name.
+ - **Package detail** (`/ui/package/{ecosystem}/{name}`) -- metadata, license, vulnerabilities, and version list for a package. You can select two versions to compare.
+-- **Version detail** (`/ui/package/{ecosystem}/{name}/{version}`) -- per-version metadata, integrity hash, artifact cache status, and hit counts.
+-- **Source browser** (`/ui/package/{ecosystem}/{name}/{version}/browse`) -- browse files inside cached archives with syntax highlighting for text files and image previews.
++- **Version detail** (`/ui/package/{ecosystem}/{name}/{version}`) -- per-version metadata, integrity hash, artifact cache status, and hit counts. Files from a [named repository](docs/configuration.md#named-repositories) are listed in a group of their own.
++- **Source browser** (`/ui/package/{ecosystem}/{name}/{version}/browse`) -- browse files inside cached archives with syntax highlighting for text files and image previews. `?repository={name}` browses a named repository's files instead of the default upstream's; the version diff takes it too.
+ - **Version diff** (`/ui/package/{ecosystem}/{name}/compare/{v1}...{v2}`) -- side-by-side diff of two cached versions showing added, removed, and changed files.
+ - **Projects** (`/ui/projects`) -- with the [project inventory](docs/configuration.md#project-inventory) enabled, the package versions each repository's uploaded SBOM lists, marked when outdated. Package pages then show which projects use each version.
+ 
+diff --git a/docs/configuration.md b/docs/configuration.md
+index e6253a7..8e9464c 100644
+--- a/docs/configuration.md
++++ b/docs/configuration.md
+@@ -1437,8 +1437,16 @@ and versions it holds back are not listed on the package page.
+ [Cooldown profiles](#cooldown-profiles) apply to repositories too:
+ `/cooldown/3d/repo/corp/cargo/` serves the `corp` repository under the `3d`
+ policy. Credentials for a repository's upstreams go in `upstream.auth` like
+-any other (see [URL matching](#url-matching)). `proxy mirror`, the mirror
+-API and the upstreams page don't know named repositories yet.
++any other (see [URL matching](#url-matching)). `proxy mirror` and the mirror
++API don't know named repositories yet.
++
++The upstreams page lists a repository's upstreams under their ecosystem, as
++`upstream.repositories.corp.cargo` at `/repo/corp/cargo/`. Its files are
++recorded under the same package versions as the default upstream's, so the
++version page lists them in a group of their own, and browsing, comparing and
++deleting a version's files take a `repository` parameter to reach them
++(`/ui/package/cargo/demo/1.0.0/browse?repository=corp`). Without it they
++work on the default upstream's files.
+ 
+ This field has no environment variable, as with the other named upstream maps.
+ 
+@@ -2455,6 +2463,8 @@ curl -X DELETE 'http://localhost:8080/api/cache/maven/com.google.guava:guava/32.
+ 
+ The name is the package name the UI shows, for example `group:artifact` for Maven. An RPM package's `filename` is its path under `upstream.rpm` (`updates/40/Everything/x86_64/Packages/c/curl-8.6.0-10.fc40.x86_64.rpm`), since repositories under one upstream can ship different files under one name. The response lists the deleted files. The next request for a deleted file fetches it from the upstream again. The stored bytes are removed after the same delay as a replaced artifact, so downloads already in progress can finish.
+ 
++A whole-version delete removes the default upstream's files. Add `repository=corp` to remove those of the [named repository](#named-repositories) `corp` instead, which are recorded under the same version. `filename` takes a file by the name the version page lists for deletion, whichever upstream it came from.
++
+ Pushed archives are not touched: a whole-version delete skips them, and naming one answers 409. Delete those through the [hosted API](#hosted-packages).
+ 
+ With `upstream.git` set, `DELETE /api/git/{upstream}/{repo}` removes one repository from the [git cache](#git-repositories), and the `/ui/git` page gets a Delete button per repository:
+diff --git a/docs/swagger/docs.go b/docs/swagger/docs.go
+index 5dc5c31..caae538 100644
+--- a/docs/swagger/docs.go
++++ b/docs/swagger/docs.go
+@@ -123,7 +123,7 @@ const docTemplate = `{
+         },
+         "/api/cache/{ecosystem}/{name}/{version}": {
+             "delete": {
+-                "description": "Removes the cached files of name@version, or only the one named by filename, so the next request fetches them from the upstream again. Pushed archives are not touched; delete those through /api/hosted.",
++                "description": "Removes the cached files of name@version from the default upstream or the named repository, or only the one named by filename, so the next request fetches them from the upstream again. Pushed archives are not touched; delete those through /api/hosted.",
+                 "produces": [
+                     "application/json"
+                 ],
+@@ -155,9 +155,15 @@ const docTemplate = `{
+                     },
+                     {
+                         "type": "string",
+-                        "description": "Delete only this file",
++                        "description": "Delete only this file, by the name the version page lists it under",
+                         "name": "filename",
+                         "in": "query"
++                    },
++                    {
++                        "type": "string",
++                        "description": "Without filename, delete the files of this named repository of upstream.repositories instead of the default upstream's",
++                        "name": "repository",
++                        "in": "query"
+                     }
+                 ],
+                 "responses": {
+@@ -841,6 +847,12 @@ const docTemplate = `{
+                         "description": "Directory path inside the archive",
+                         "name": "path",
+                         "in": "query"
++                    },
++                    {
++                        "type": "string",
++                        "description": "Named repository of upstream.repositories the artifact was cached from; the default upstream if empty",
++                        "name": "repository",
++                        "in": "query"
+                     }
+                 ],
+                 "responses": {
+@@ -903,6 +915,12 @@ const docTemplate = `{
+                         "name": "filepath",
+                         "in": "path",
+                         "required": true
++                    },
++                    {
++                        "type": "string",
++                        "description": "Named repository of upstream.repositories the artifact was cached from; the default upstream if empty",
++                        "name": "repository",
++                        "in": "query"
+                     }
+                 ],
+                 "responses": {
+@@ -971,6 +989,12 @@ const docTemplate = `{
+                         "name": "toVersion",
+                         "in": "path",
+                         "required": true
++                    },
++                    {
++                        "type": "string",
++                        "description": "Named repository of upstream.repositories both artifacts were cached from; the default upstream if empty",
++                        "name": "repository",
++                        "in": "query"
+                     }
+                 ],
+                 "responses": {
+diff --git a/docs/swagger/swagger.json b/docs/swagger/swagger.json
+index 502b2ce..992ffa6 100644
+--- a/docs/swagger/swagger.json
++++ b/docs/swagger/swagger.json
+@@ -116,7 +116,7 @@
+         },
+         "/api/cache/{ecosystem}/{name}/{version}": {
+             "delete": {
+-                "description": "Removes the cached files of name@version, or only the one named by filename, so the next request fetches them from the upstream again. Pushed archives are not touched; delete those through /api/hosted.",
++                "description": "Removes the cached files of name@version from the default upstream or the named repository, or only the one named by filename, so the next request fetches them from the upstream again. Pushed archives are not touched; delete those through /api/hosted.",
+                 "produces": [
+                     "application/json"
+                 ],
+@@ -148,9 +148,15 @@
+                     },
+                     {
+                         "type": "string",
+-                        "description": "Delete only this file",
++                        "description": "Delete only this file, by the name the version page lists it under",
+                         "name": "filename",
+                         "in": "query"
++                    },
++                    {
++                        "type": "string",
++                        "description": "Without filename, delete the files of this named repository of upstream.repositories instead of the default upstream's",
++                        "name": "repository",
++                        "in": "query"
+                     }
+                 ],
+                 "responses": {
+@@ -834,6 +840,12 @@
+                         "description": "Directory path inside the archive",
+                         "name": "path",
+                         "in": "query"
++                    },
++                    {
++                        "type": "string",
++                        "description": "Named repository of upstream.repositories the artifact was cached from; the default upstream if empty",
++                        "name": "repository",
++                        "in": "query"
+                     }
+                 ],
+                 "responses": {
+@@ -896,6 +908,12 @@
+                         "name": "filepath",
+                         "in": "path",
+                         "required": true
++                    },
++                    {
++                        "type": "string",
++                        "description": "Named repository of upstream.repositories the artifact was cached from; the default upstream if empty",
++                        "name": "repository",
++                        "in": "query"
+                     }
+                 ],
+                 "responses": {
+@@ -964,6 +982,12 @@
+                         "name": "toVersion",
+                         "in": "path",
+                         "required": true
++                    },
++                    {
++                        "type": "string",
++                        "description": "Named repository of upstream.repositories both artifacts were cached from; the default upstream if empty",
++                        "name": "repository",
++                        "in": "query"
+                     }
+                 ],
+                 "responses": {
+diff --git a/internal/handler/repository_scope.go b/internal/handler/repository_scope.go
+index 2fc1b61..e468eca 100644
+--- a/internal/handler/repository_scope.go
++++ b/internal/handler/repository_scope.go
+@@ -57,3 +57,23 @@ func (s repositoryScope) filename(filename string) string {
+ func (s repositoryScope) sharesVersions() bool {
+ 	return s == ""
+ }
++
++// ArtifactRepository returns the named repository a cached artifact's file
++// name belongs to, "" for the default upstream, and the file name as the
++// repository's upstream serves it. The repository is told by name alone, so
++// files cached before it was pointed at another upstream count as its own.
++func ArtifactRepository(filename string) (repository, upstreamFilename string) {
++	rest, ok := strings.CutPrefix(filename, repositoryScopePrefix)
++	if !ok {
++		return "", filename
++	}
++	scope, upstreamFilename, ok := strings.Cut(rest, "/")
++	hashLen := 1 + hex.EncodedLen(repositoryScopeHashBytes)
++	if !ok || len(scope) <= hashLen || scope[len(scope)-hashLen] != '-' {
++		return "", filename
++	}
++	if _, err := hex.DecodeString(scope[len(scope)-hashLen+1:]); err != nil {
++		return "", filename
++	}
++	return scope[:len(scope)-hashLen], upstreamFilename
++}
+diff --git a/internal/handler/repository_scope_test.go b/internal/handler/repository_scope_test.go
+index 20aafc8..0655d14 100644
+--- a/internal/handler/repository_scope_test.go
++++ b/internal/handler/repository_scope_test.go
+@@ -105,3 +105,25 @@ func TestDefaultRoutesRejectEncodedSlashes(t *testing.T) {
+ 		})
+ 	}
+ }
++
++func TestArtifactRepository(t *testing.T) {
++	scope := newRepositoryScope("corp-eu", "https://cargo.corp.test", "https://crates.corp.test")
++	for _, tt := range []struct {
++		filename, repository, upstreamFilename string
++	}{
++		{"demo-1.0.0.crate", "", "demo-1.0.0.crate"},
++		{scope.filename("demo-1.0.0.crate"), "corp-eu", "demo-1.0.0.crate"},
++		{scope.filename("demo-1.0-py3-none-any.whl.metadata"), "corp-eu", "demo-1.0-py3-none-any.whl.metadata"},
++		// Not a scope: no hash, a short one, or one that isn't hex.
++		{"_repo/corp/demo-1.0.0.crate", "", "_repo/corp/demo-1.0.0.crate"},
++		{"_repo/corp-0123/demo-1.0.0.crate", "", "_repo/corp-0123/demo-1.0.0.crate"},
++		{"_repo/corp-0123456789abcdeg/demo-1.0.0.crate", "", "_repo/corp-0123456789abcdeg/demo-1.0.0.crate"},
++		{"_repo/-0123456789abcdef/demo-1.0.0.crate", "", "_repo/-0123456789abcdef/demo-1.0.0.crate"},
++		{"_repo/corp-0123456789abcdef", "", "_repo/corp-0123456789abcdef"},
++	} {
++		repository, upstreamFilename := ArtifactRepository(tt.filename)
++		if repository != tt.repository || upstreamFilename != tt.upstreamFilename {
++			t.Errorf("ArtifactRepository(%q) = %q, %q, want %q, %q", tt.filename, repository, upstreamFilename, tt.repository, tt.upstreamFilename)
++		}
++	}
++}
+diff --git a/internal/server/browse.go b/internal/server/browse.go
+index fb3e090..ecac10a 100644
+--- a/internal/server/browse.go
++++ b/internal/server/browse.go
+@@ -65,8 +65,10 @@ func (l *compareLimiter) release() {
+ 	l.active--
+ }
+ 
+-// firstBrowsableArtifact returns the first cached artifact that can be opened as
+-// an archive, or nil if the version has none.
++// firstBrowsableArtifact returns the first cached artifact from repository
++// that can be opened as an archive, or nil if the version has none there.
++// repository is a named repository of upstream.repositories, or "" for the
++// default upstream: both record their files under one version PURL.
+ //
+ // A version's artifact list is not all archives: a PEP 658 core-metadata sidecar
+ // resolves to the same name and version as the distribution it describes, so it
+@@ -74,9 +76,9 @@ func (l *compareLimiter) release() {
+ // sorts before '.' one can even precede the real distribution in the
+ // filename-ordered list, so selecting blindly would hand openArchive a file it
+ // cannot parse.
+-func firstBrowsableArtifact(artifacts []database.Artifact) *database.Artifact {
++func firstBrowsableArtifact(artifacts []database.Artifact, repository string) *database.Artifact {
+ 	for i := range artifacts {
+-		if artifacts[i].StoragePath.Valid && !isMetadataSidecar(artifacts[i].Filename) {
++		if artifacts[i].StoragePath.Valid && !isMetadataSidecar(artifacts[i].Filename) && artifactRepository(artifacts[i]) == repository {
+ 			return &artifacts[i]
+ 		}
+ 	}
+@@ -84,6 +86,13 @@ func firstBrowsableArtifact(artifacts []database.Artifact) *database.Artifact {
+ 	return nil
+ }
+ 
++// artifactRepository returns the named repository art was cached from, or ""
++// for the default upstream.
++func artifactRepository(art database.Artifact) string {
++	repository, _ := handler.ArtifactRepository(art.Filename)
++	return repository
++}
++
+ // isMetadataSidecar reports whether filename is a core-metadata sidecar rather
+ // than a distribution archive.
+ func isMetadataSidecar(filename string) bool {
+@@ -181,6 +190,7 @@ type BrowseFileInfo struct {
+ // @Param name path string true "Package name"
+ // @Param version path string true "Version"
+ // @Param path query string false "Directory path inside the archive"
++// @Param repository query string false "Named repository of upstream.repositories the artifact was cached from; the default upstream if empty"
+ // @Success 200 {object} BrowseListResponse
+ // @Failure 404 {object} ErrorResponse
+ // @Failure 500 {object} ErrorResponse
+@@ -285,7 +295,7 @@ func (s *Server) browseList(w http.ResponseWriter, r *http.Request, ecosystem, n
+ 		return
+ 	}
+ 
+-	cachedArtifact := firstBrowsableArtifact(artifacts)
++	cachedArtifact := firstBrowsableArtifact(artifacts, r.URL.Query().Get("repository"))
+ 
+ 	if cachedArtifact == nil {
+ 		notFound(w, "artifact not cached")
+@@ -344,6 +354,7 @@ func (s *Server) browseList(w http.ResponseWriter, r *http.Request, ecosystem, n
+ // @Param name path string true "Package name"
+ // @Param version path string true "Version"
+ // @Param filepath path string true "File path inside the archive"
++// @Param repository query string false "Named repository of upstream.repositories the artifact was cached from; the default upstream if empty"
+ // @Success 200 {file} file
+ // @Failure 400 {object} ErrorResponse
+ // @Failure 404 {object} ErrorResponse
+@@ -368,7 +379,7 @@ func (s *Server) browseFile(w http.ResponseWriter, r *http.Request, ecosystem, n
+ 		return
+ 	}
+ 
+-	cachedArtifact := firstBrowsableArtifact(artifacts)
++	cachedArtifact := firstBrowsableArtifact(artifacts, r.URL.Query().Get("repository"))
+ 
+ 	if cachedArtifact == nil {
+ 		notFound(w, "artifact not cached")
+@@ -601,6 +612,9 @@ type BrowseSourceData struct {
+ 	PackageName    string
+ 	Version        string
+ 	EscapedVersion string
++	// Repository is the named repository whose files are browsed, "" for
++	// the default upstream's.
++	Repository string
+ }
+ 
+ // handleBrowseSource is now showBrowseSource in server.go, dispatched via handlePackagePath.
+@@ -615,6 +629,7 @@ type BrowseSourceData struct {
+ // @Param name path string true "Package name"
+ // @Param fromVersion path string true "From version"
+ // @Param toVersion path string true "To version"
++// @Param repository query string false "Named repository of upstream.repositories both artifacts were cached from; the default upstream if empty"
+ // @Success 200 {object} map[string]any
+ // @Failure 404 {object} ErrorResponse
+ // @Failure 500 {object} ErrorResponse
+@@ -638,8 +653,9 @@ func (s *Server) compareDiff(w http.ResponseWriter, r *http.Request, ecosystem,
+ 	}
+ 
+ 	// Find cached artifacts
+-	fromArtifact := firstBrowsableArtifact(fromArtifacts)
+-	toArtifact := firstBrowsableArtifact(toArtifacts)
++	repository := r.URL.Query().Get("repository")
++	fromArtifact := firstBrowsableArtifact(fromArtifacts, repository)
++	toArtifact := firstBrowsableArtifact(toArtifacts, repository)
+ 
+ 	if fromArtifact == nil || toArtifact == nil {
+ 		notFound(w, "one or both versions not cached")
+@@ -720,6 +736,9 @@ type ComparePageData struct {
+ 	ToVersion          string
+ 	EscapedFromVersion string
+ 	EscapedToVersion   string
++	// Repository is the named repository whose files are compared, "" for
++	// the default upstream's.
++	Repository string
+ }
+ 
+ // handleComparePage is now showComparePage in server.go, dispatched via handlePackagePath.
+diff --git a/internal/server/browse_test.go b/internal/server/browse_test.go
+index 16b21f3..35f2eba 100644
+--- a/internal/server/browse_test.go
++++ b/internal/server/browse_test.go
+@@ -926,40 +926,57 @@ func TestFirstBrowsableArtifact(t *testing.T) {
+ 		return database.Artifact{Filename: filename}
+ 	}
+ 
++	corp := "_repo/corp-0123456789abcdef/"
+ 	tests := []struct {
+-		name      string
+-		artifacts []database.Artifact
+-		want      string
++		name       string
++		artifacts  []database.Artifact
++		repository string
++		want       string
+ 	}{
+-		{"no artifacts", nil, ""},
++		{"no artifacts", nil, "", ""},
+ 		{
+ 			"sidecar only is not browsable",
+ 			[]database.Artifact{cached("foo-1.0-py3-none-any.whl.metadata")},
+-			"",
++			"", "",
+ 		},
+ 		{
+ 			// '-' (0x2D) sorts before '.' (0x2E), so the sidecar precedes the
+ 			// sdist in the filename-ordered list the query returns.
+ 			"sidecar sorting ahead of the sdist is skipped",
+ 			[]database.Artifact{cached("foo-1.0-py3-none-any.whl.metadata"), cached("foo-1.0.tar.gz")},
+-			"foo-1.0.tar.gz",
++			"", "foo-1.0.tar.gz",
+ 		},
+ 		{
+ 			"sidecar skipped in favour of its own wheel",
+ 			[]database.Artifact{cached("foo-1.0-py3-none-any.whl.metadata"), cached("foo-1.0-py3-none-any.whl")},
+-			"foo-1.0-py3-none-any.whl",
++			"", "foo-1.0-py3-none-any.whl",
+ 		},
+ 		{
+ 			"uncached archive is still not selected",
+ 			[]database.Artifact{cached("foo-1.0.tar.gz.metadata"), uncached("foo-1.0.tar.gz")},
++			"", "",
++		},
++		{"plain sdist", []database.Artifact{cached("foo-1.0.tar.gz")}, "", "foo-1.0.tar.gz"},
++		{
++			// A named repository records its files under the same version.
++			"default upstream skips a named repository's file",
++			[]database.Artifact{cached(corp + "foo-1.0.tar.gz"), cached("foo-1.0.tar.gz")},
+ 			"",
++			"foo-1.0.tar.gz",
++		},
++		{
++			"named repository takes its own file",
++			[]database.Artifact{cached(corp + "foo-1.0.tar.gz"), cached("foo-1.0.tar.gz")},
++			"corp",
++			corp + "foo-1.0.tar.gz",
+ 		},
+-		{"plain sdist", []database.Artifact{cached("foo-1.0.tar.gz")}, "foo-1.0.tar.gz"},
++		{"named repository without a file", []database.Artifact{cached("foo-1.0.tar.gz")}, "corp", ""},
++		{"default upstream without a file", []database.Artifact{cached(corp + "foo-1.0.tar.gz")}, "", ""},
+ 	}
+ 
+ 	for _, tt := range tests {
+ 		t.Run(tt.name, func(t *testing.T) {
+-			got := firstBrowsableArtifact(tt.artifacts)
++			got := firstBrowsableArtifact(tt.artifacts, tt.repository)
+ 
+ 			if tt.want == "" {
+ 				if got != nil {
+@@ -977,3 +994,71 @@ func TestFirstBrowsableArtifact(t *testing.T) {
+ 		})
+ 	}
+ }
++
++// A named repository records its files under the default upstream's version
++// PURL, so browsing and comparing pick the upstream by the repository
++// parameter.
++func TestBrowseNamedRepository(t *testing.T) {
++	ts := newTestServer(t)
++	defer ts.close()
++	seedCompareVersions(t, ts)
++
++	artifactsDir := filepath.Join(ts.tempDir, "artifacts")
++	corpArchive := createArchiveWithContent(t, map[string]string{"CORP.md": "corp\n"})
++	if err := os.WriteFile(filepath.Join(artifactsDir, "corp.tar.gz"), corpArchive, 0644); err != nil {
++		t.Fatal(err)
++	}
++	if err := ts.db.UpsertArtifact(&database.Artifact{
++		VersionPURL: "pkg:npm/test-compare@1.0.0",
++		Filename:    "_repo/corp-0123456789abcdef/test-compare-1.0.0.tgz",
++		UpstreamURL: "https://npm.corp.example/test-compare/-/test-compare-1.0.0.tgz",
++		StoragePath: sql.NullString{String: "corp.tar.gz", Valid: true},
++	}); err != nil {
++		t.Fatal(err)
++	}
++	get := func(target string) *httptest.ResponseRecorder {
++		w := httptest.NewRecorder()
++		ts.handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, target, nil))
++		return w
++	}
++
++	for _, tt := range []struct {
++		query, want, notWant string
++	}{
++		{"", "README.md", "CORP.md"},
++		{"&repository=corp", "CORP.md", "README.md"},
++	} {
++		w := get("/ui/api/browse/npm/test-compare/1.0.0?path=" + tt.query)
++		if w.Code != http.StatusOK {
++			t.Fatalf("list %q: status %d: %s", tt.query, w.Code, w.Body.String())
++		}
++		if body := w.Body.String(); !strings.Contains(body, tt.want) || strings.Contains(body, tt.notWant) {
++			t.Errorf("list %q = %s, want %s and not %s", tt.query, body, tt.want, tt.notWant)
++		}
++	}
++	if w := get("/ui/api/browse/npm/test-compare/1.0.0/file/CORP.md?repository=corp"); w.Code != http.StatusOK || w.Body.String() != "corp\n" {
++		t.Errorf("repository file: status %d, body %q", w.Code, w.Body.String())
++	}
++	if w := get("/ui/api/browse/npm/test-compare/1.0.0/file/CORP.md"); w.Code != http.StatusNotFound {
++		t.Errorf("repository file from the default upstream: status %d, want 404", w.Code)
++	}
++	if w := get("/ui/api/browse/npm/test-compare/2.0.0?repository=corp"); w.Code != http.StatusNotFound {
++		t.Errorf("version the repository didn't cache: status %d, want 404", w.Code)
++	}
++	if w := get("/ui/api/compare/npm/test-compare/1.0.0/2.0.0?repository=corp"); w.Code != http.StatusNotFound {
++		t.Errorf("compare with a version the repository didn't cache: status %d, want 404", w.Code)
++	}
++	if w := get("/ui/api/compare/npm/test-compare/1.0.0/2.0.0"); w.Code != http.StatusOK || strings.Contains(w.Body.String(), "CORP.md") {
++		t.Errorf("default upstream compare: status %d, body %s", w.Code, w.Body.String())
++	}
++
++	for _, page := range []string{
++		"/ui/package/npm/test-compare/1.0.0/browse?repository=corp",
++		"/ui/package/npm/test-compare/compare/1.0.0...2.0.0?repository=corp",
++	} {
++		w := get(page)
++		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "const repository = 'corp';") {
++			t.Errorf("%s: status %d, page doesn't pass the repository to its API calls", page, w.Code)
++		}
++	}
++}
+diff --git a/internal/server/cache_api.go b/internal/server/cache_api.go
+index 771d333..07b8878 100644
+--- a/internal/server/cache_api.go
++++ b/internal/server/cache_api.go
+@@ -16,13 +16,14 @@ type CacheDeleteResponse struct {
+ 
+ // handleCacheDelete handles DELETE /api/cache/{ecosystem}/{name}/{version}
+ // @Summary Delete cached artifacts
+-// @Description Removes the cached files of name@version, or only the one named by filename, so the next request fetches them from the upstream again. Pushed archives are not touched; delete those through /api/hosted.
++// @Description Removes the cached files of name@version from the default upstream or the named repository, or only the one named by filename, so the next request fetches them from the upstream again. Pushed archives are not touched; delete those through /api/hosted.
+ // @Tags cache
+ // @Produce json
+ // @Param ecosystem path string true "Ecosystem"
+ // @Param name path string true "Package name as shown in the UI, e.g. com.google.guava:guava for Maven"
+ // @Param version path string true "Version"
+-// @Param filename query string false "Delete only this file"
++// @Param filename query string false "Delete only this file, by the name the version page lists it under"
++// @Param repository query string false "Without filename, delete the files of this named repository of upstream.repositories instead of the default upstream's"
+ // @Success 200 {object} CacheDeleteResponse
+ // @Failure 400 {object} ErrorResponse
+ // @Failure 404 {object} ErrorResponse
+@@ -40,7 +41,7 @@ func (s *Server) handleCacheDelete(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	last := len(segments) - 1
+ 	ecosystem, name, version := chi.URLParam(r, "ecosystem"), strings.Join(segments[:last], "/"), segments[last]
+-	filename := r.URL.Query().Get("filename")
++	filename, repository := r.URL.Query().Get("filename"), r.URL.Query().Get("repository")
+ 
+ 	versionPURL := s.cachedVersionPURL(ecosystem, name, version)
+ 	if versionPURL == "" {
+@@ -59,6 +60,11 @@ func (s *Server) handleCacheDelete(w http.ResponseWriter, r *http.Request) {
+ 		if filename != "" && art.Filename != filename {
+ 			continue
+ 		}
++		// A named repository records its files under the default
++		// upstream's version PURL, so a whole-version delete picks one.
++		if filename == "" && artifactRepository(art) != repository {
++			continue
++		}
+ 		if !art.StoragePath.Valid {
+ 			continue
+ 		}
+diff --git a/internal/server/cache_api_test.go b/internal/server/cache_api_test.go
+index 8e66755..3388b5c 100644
+--- a/internal/server/cache_api_test.go
++++ b/internal/server/cache_api_test.go
+@@ -3,8 +3,10 @@ package server
+ import (
+ 	"database/sql"
+ 	"encoding/json"
++	"fmt"
+ 	"net/http"
+ 	"net/http/httptest"
++	"net/url"
+ 	"slices"
+ 	"strings"
+ 	"testing"
+@@ -181,3 +183,125 @@ func TestVersionPage_CacheDeleteButtons(t *testing.T) {
+ 		}
+ 	}
+ }
++
++// seedRepositoryArtifacts adds the named repository corp's copy of lib-1.0.jar
++// to the version seedCacheDeleteVersion caches: a named repository records its
++// files under the default upstream's version PURL.
++func seedRepositoryArtifacts(t *testing.T, db *database.DB) string {
++	t.Helper()
++	filename := "_repo/corp-0123456789abcdef/lib-1.0.jar"
++	if err := db.UpsertArtifact(&database.Artifact{
++		VersionPURL: cacheTestVersion,
++		Filename:    filename,
++		UpstreamURL: "https://maven.corp.example/com/example/lib/1.0/lib-1.0.jar",
++		StoragePath: sql.NullString{String: "objects/corp/lib-1.0.jar", Valid: true},
++		FetchedAt:   sql.NullTime{Time: time.Now(), Valid: true},
++		Source:      database.SourceUpstream,
++	}); err != nil {
++		t.Fatalf("UpsertArtifact: %v", err)
++	}
++	return filename
++}
++
++func TestCacheDelete_NamedRepository(t *testing.T) {
++	ts := newTestServer(t)
++	defer ts.close()
++	seedCacheDeleteVersion(t, ts.db, false)
++	corpJar := seedRepositoryArtifacts(t, ts.db)
++
++	if w := cacheDelete(ts, "/api/cache/maven/com.example:lib/1.0"); w.Code != http.StatusOK {
++		t.Fatalf("default upstream: status = %d, want 200; body: %s", w.Code, w.Body.String())
++	}
++	if got := cachedFiles(t, ts.db); !slices.Equal(got, []string{corpJar}) {
++		t.Errorf("after deleting the default upstream's files, still cached = %v, want only the repository's", got)
++	}
++	if w := cacheDelete(ts, "/api/cache/maven/com.example:lib/1.0?repository=other"); w.Code != http.StatusNotFound {
++		t.Errorf("unknown repository: status = %d, want 404", w.Code)
++	}
++	w := cacheDelete(ts, "/api/cache/maven/com.example:lib/1.0?repository=corp")
++	if w.Code != http.StatusOK {
++		t.Fatalf("repository: status = %d, want 200; body: %s", w.Code, w.Body.String())
++	}
++	var resp CacheDeleteResponse
++	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
++		t.Fatalf("decoding response: %v", err)
++	}
++	if !slices.Equal(resp.Deleted, []string{corpJar}) {
++		t.Errorf("deleted = %v, want the repository's jar", resp.Deleted)
++	}
++	if got := cachedFiles(t, ts.db); len(got) != 0 {
++		t.Errorf("still cached = %v, want nothing", got)
++	}
++}
++
++func TestCacheDelete_RepositoryFileByName(t *testing.T) {
++	ts := newTestServer(t)
++	defer ts.close()
++	seedCacheDeleteVersion(t, ts.db, false)
++	corpJar := seedRepositoryArtifacts(t, ts.db)
++
++	if w := cacheDelete(ts, "/api/cache/maven/com.example:lib/1.0?filename="+url.QueryEscape(corpJar)); w.Code != http.StatusOK {
++		t.Fatalf("status = %d, want 200; body: %s", w.Code, w.Body.String())
++	}
++	if got := cachedFiles(t, ts.db); !slices.Equal(got, []string{"lib-1.0.jar", "lib-1.0.jar.sha1"}) {
++		t.Errorf("still cached = %v, want the default upstream's files", got)
++	}
++}
++
++func TestVersionPage_GroupsNamedRepositoryFiles(t *testing.T) {
++	ts := newTestServer(t)
++	defer ts.close()
++	seedCacheDeleteVersion(t, ts.db, false)
++	corpJar := seedRepositoryArtifacts(t, ts.db)
++	ts.server.cfg.CacheDelete = true
++
++	w := httptest.NewRecorder()
++	ts.handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/ui/package/maven/com.example:lib/1.0", nil))
++	if w.Code != http.StatusOK {
++		t.Fatalf("status = %d, want 200", w.Code)
++	}
++	body := w.Body.String()
++	defaultGroup := strings.Index(body, "Artifacts (2)")
++	corpGroup := strings.Index(body, `Artifacts from repository <span class="font-mono">corp</span> (1)`)
++	if defaultGroup < 0 || corpGroup < defaultGroup {
++		t.Fatalf("page doesn't list the default upstream's files and then corp's in groups of their own")
++	}
++	if !strings.Contains(body, `data-repository="corp"`) || strings.Count(body, `data-label="Delete all cached files"`) != 2 {
++		t.Errorf("each group needs its own delete-all button, corp's with its repository")
++	}
++	// The repository's file is listed by its upstream name and deleted by
++	// the name it is cached under.
++	if !strings.Contains(body, `data-filename="`+corpJar+`"`) || strings.Count(body, `<div class="font-mono text-sm">lib-1.0.jar</div>`) != 2 {
++		t.Errorf("repository file isn't listed by its upstream name with its cached name to delete")
++	}
++}
++
++func TestArtifactGroups(t *testing.T) {
++	cached := func(filename string) database.Artifact {
++		return database.Artifact{Filename: filename, StoragePath: sql.NullString{String: "o/" + filename, Valid: true}, Source: database.SourceUpstream}
++	}
++	groups := artifactGroups([]database.Artifact{
++		cached("_repo/zeta-0123456789abcdef/demo-1.0.0.crate"),
++		cached("_repo/corp-0123456789abcdef/demo-1.0.0.crate"),
++		// A file cached before corp was pointed at another upstream is
++		// still corp's.
++		cached("_repo/corp-fedcba9876543210/demo-1.0.0.crate"),
++		{Filename: "demo-1.0.0.crate"},
++		cached("demo-1.0.0.crate.metadata"),
++	})
++	var got []string
++	for _, g := range groups {
++		got = append(got, fmt.Sprintf("%q:%d browsable=%v deletable=%v", g.Repository, len(g.Artifacts), g.Browsable, g.Deletable))
++	}
++	want := []string{
++		`"":2 browsable=false deletable=true`,
++		`"corp":2 browsable=true deletable=true`,
++		`"zeta":1 browsable=true deletable=true`,
++	}
++	if !slices.Equal(got, want) {
++		t.Errorf("groups = %v, want %v", got, want)
++	}
++	if name := groups[1].Artifacts[0].UpstreamFilename; name != "demo-1.0.0.crate" {
++		t.Errorf("upstream file name = %q, want demo-1.0.0.crate", name)
++	}
++}
+diff --git a/internal/server/dashboard.go b/internal/server/dashboard.go
+index ae6e901..7558f93 100644
+--- a/internal/server/dashboard.go
++++ b/internal/server/dashboard.go
+@@ -87,21 +87,40 @@ type PackageShowData struct {
+ // VersionShowData contains data for rendering the version show page.
+ type VersionShowData struct {
+ 	Layout
+-	Package           *database.Package
+-	Version           *database.Version
+-	Artifacts         []database.Artifact
+-	Vulnerabilities   []database.Vulnerability
+-	IsOutdated        bool
+-	LicenseCategory   string
+-	HasCachedArtifact bool
+-	// HasDeletableArtifact is true when a stored artifact was fetched from
+-	// the upstream rather than pushed.
+-	HasDeletableArtifact bool
++	Package         *database.Package
++	Version         *database.Version
++	Vulnerabilities []database.Vulnerability
++	IsOutdated      bool
++	LicenseCategory string
++	// Artifacts are the version's files, the default upstream's first, then
++	// each named repository's.
++	Artifacts []ArtifactGroup
+ 	// ImageTags names the tags whose cached image contains a container
+ 	// image's blob.
+ 	ImageTags []string
+ }
+ 
++// ArtifactGroup is a version's files from one upstream: the default one, or
++// a named repository of upstream.repositories, which records its files under
++// the same version PURL.
++type ArtifactGroup struct {
++	// Repository is the named repository, "" for the default upstream.
++	Repository string
++	Artifacts  []VersionArtifact
++	// Browsable is true when a cached file can be opened as an archive.
++	Browsable bool
++	// Deletable is true when a stored file was fetched from the upstream
++	// rather than pushed.
++	Deletable bool
++}
++
++// VersionArtifact is a cached file and the name its upstream serves it
++// under, without a named repository's prefix.
++type VersionArtifact struct {
++	database.Artifact
++	UpstreamFilename string
++}
++
+ // SearchPageData contains data for rendering the search results page.
+ type SearchPageData struct {
+ 	Layout
+diff --git a/internal/server/repositories_test.go b/internal/server/repositories_test.go
+index 9365d59..57294e7 100644
+--- a/internal/server/repositories_test.go
++++ b/internal/server/repositories_test.go
+@@ -77,6 +77,7 @@ func runNamedRepositories(t *testing.T, driver string) {
+ 		"crates-only": {"cargo": corp.URL + "/cargo", "cargo_download": corp.URL + "/crates"},
+ 	}
+ 	cfg.Cooldown = config.CooldownConfig{Profiles: map[string]config.CooldownConfig{"3d": {Default: "3d"}}}
++	cfg.CacheDelete = true
+ 	if err := cfg.Validate(); err != nil {
+ 		t.Fatal(err)
+ 	}
+@@ -127,6 +128,61 @@ func runNamedRepositories(t *testing.T, driver string) {
+ 	t.Run("routing", func(t *testing.T) {
+ 		assertRepositoryRouting(t, getter(t))
+ 	})
++	t.Run("web UI and cache API", func(t *testing.T) {
++		del := func(path string) int {
++			t.Helper()
++			req, err := http.NewRequest(http.MethodDelete, cfg.BaseURL+path, nil)
++			if err != nil {
++				t.Fatal(err)
++			}
++			resp, err := client.Do(req)
++			if err != nil {
++				t.Fatal(err)
++			}
++			_ = resp.Body.Close()
++			return resp.StatusCode
++		}
++		assertRepositoryUI(t, getter(t), del, publicCounts, corpCounts)
++	})
++}
++
++// assertRepositoryUI checks that the web UI and the cache API tell the
++// default upstream's files of a version apart from a named repository's,
++// which are recorded under the same version PURL. It runs after
++// assertRepositoryArtifacts cached demo 1.0.0 from both.
++func assertRepositoryUI(t *testing.T, get func(string) (int, string), del func(string) int, publicCounts, corpCounts func(string) int) {
++	t.Helper()
++	status, body := get("/ui/upstreams")
++	if status != http.StatusOK || !strings.Contains(body, "/repo/corp/cargo/") || !strings.Contains(body, "upstream.repositories.corp.pypi_download") {
++		t.Errorf("upstreams page doesn't list the corp repository: status %d", status)
++	}
++	status, body = get("/ui/package/cargo/demo/1.0.0")
++	if status != http.StatusOK || !strings.Contains(body, `Artifacts from repository <span class="font-mono">corp</span> (1)`) ||
++		!strings.Contains(body, "/1.0.0/browse?repository=corp") {
++		t.Errorf("version page doesn't show corp's crate in a group of its own: status %d", status)
++	}
++
++	const crate = "/crates/demo/demo-1.0.0.crate"
++	if status := del("/api/cache/cargo/demo/1.0.0"); status != http.StatusOK {
++		t.Fatalf("deleting the default upstream's crate: status %d", status)
++	}
++	for _, path := range []string{"/cargo/crates/demo/1.0.0/download", "/repo/corp/cargo/crates/demo/1.0.0/download"} {
++		if status, _ := get(path); status != http.StatusOK {
++			t.Fatalf("%s: status %d", path, status)
++		}
++	}
++	if public, corp := publicCounts(crate), corpCounts(crate); public != 2 || corp != 1 {
++		t.Errorf("after deleting the default upstream's crate, fetched public %d and corp %d times, want 2 and 1", public, corp)
++	}
++	if status := del("/api/cache/cargo/demo/1.0.0?repository=corp"); status != http.StatusOK {
++		t.Fatalf("deleting corp's crate: status %d", status)
++	}
++	if status, _ := get("/repo/corp/cargo/crates/demo/1.0.0/download"); status != http.StatusOK {
++		t.Fatalf("corp crate: status %d", status)
++	}
++	if public, corp := publicCounts(crate), corpCounts(crate); public != 2 || corp != 2 {
++		t.Errorf("after deleting corp's crate, fetched public %d and corp %d times, want 2 and 2", public, corp)
++	}
+ }
+ 
+ // assertRepositoryCooldownProfile checks /cooldown/{profile}/repo/{name}/:
+diff --git a/internal/server/server.go b/internal/server/server.go
+index 1d6220d..6b503b7 100644
+--- a/internal/server/server.go
++++ b/internal/server/server.go
+@@ -1305,10 +1305,6 @@ func (s *Server) showVersion(w http.ResponseWriter, r *http.Request, ecosystem,
+ 
+ 	isOutdated := pkg.LatestVersion.Valid && pkg.LatestVersion.String != version
+ 
+-	// A version whose only cached artifact is a metadata sidecar cannot be
+-	// browsed, so it must not be advertised as cached.
+-	hasCached := firstBrowsableArtifact(artifacts) != nil
+-
+ 	var imageTags []string
+ 	if pkg.Ecosystem == "oci" {
+ 		if imageTags, err = s.db.ImageTagsContaining(pkg.PURL, version, maxImageTagsShown); err != nil {
+@@ -1317,16 +1313,14 @@ func (s *Server) showVersion(w http.ResponseWriter, r *http.Request, ecosystem,
+ 	}
+ 
+ 	data := VersionShowData{
+-		Layout:               s.layoutFor(r),
+-		Package:              pkg,
+-		Version:              ver,
+-		Artifacts:            artifacts,
+-		Vulnerabilities:      vulns,
+-		IsOutdated:           isOutdated,
+-		LicenseCategory:      categorizeLicense(ver.License),
+-		HasCachedArtifact:    hasCached,
+-		HasDeletableArtifact: hasDeletableArtifact(artifacts),
+-		ImageTags:            imageTags,
++		Layout:          s.layoutFor(r),
++		Package:         pkg,
++		Version:         ver,
++		Artifacts:       artifactGroups(artifacts),
++		Vulnerabilities: vulns,
++		IsOutdated:      isOutdated,
++		LicenseCategory: categorizeLicense(ver.License),
++		ImageTags:       imageTags,
+ 	}
+ 
+ 	if err := s.templates.Render(w, "version_show", data); err != nil {
+@@ -1334,13 +1328,32 @@ func (s *Server) showVersion(w http.ResponseWriter, r *http.Request, ecosystem,
+ 	}
+ }
+ 
+-func hasDeletableArtifact(artifacts []database.Artifact) bool {
++// artifactGroups groups a version's files by the upstream they were cached
++// from, the default upstream's first and then the named repositories' by
++// name, keeping each group's files in the order given.
++func artifactGroups(artifacts []database.Artifact) []ArtifactGroup {
++	var groups []ArtifactGroup
++	index := map[string]int{}
+ 	for _, art := range artifacts {
++		repository, upstreamFilename := handler.ArtifactRepository(art.Filename)
++		i, ok := index[repository]
++		if !ok {
++			i = len(groups)
++			index[repository] = i
++			groups = append(groups, ArtifactGroup{Repository: repository})
++		}
++		groups[i].Artifacts = append(groups[i].Artifacts, VersionArtifact{Artifact: art, UpstreamFilename: upstreamFilename})
+ 		if art.StoragePath.Valid && art.Source != database.SourceLocal {
+-			return true
++			groups[i].Deletable = true
+ 		}
+ 	}
+-	return false
++	for i := range groups {
++		// A group whose only cached file is a metadata sidecar cannot be
++		// browsed, so it must not be advertised as cached.
++		groups[i].Browsable = firstBrowsableArtifact(artifacts, groups[i].Repository) != nil
++	}
++	slices.SortStableFunc(groups, func(a, b ArtifactGroup) int { return strings.Compare(a.Repository, b.Repository) })
++	return groups
+ }
+ 
+ func (s *Server) cachedVersionPURL(ecosystem, name, version string) string {
+@@ -1358,6 +1371,7 @@ func (s *Server) showBrowseSource(w http.ResponseWriter, r *http.Request, ecosys
+ 		PackageName:    name,
+ 		Version:        version,
+ 		EscapedVersion: url.PathEscape(version),
++		Repository:     r.URL.Query().Get("repository"),
+ 	}
+ 
+ 	if err := s.templates.Render(w, "browse_source", data); err != nil {
+@@ -1382,6 +1396,7 @@ func (s *Server) showComparePage(w http.ResponseWriter, r *http.Request, ecosyst
+ 		ToVersion:          parts[1],
+ 		EscapedFromVersion: url.PathEscape(parts[0]),
+ 		EscapedToVersion:   url.PathEscape(parts[1]),
++		Repository:         r.URL.Query().Get("repository"),
+ 	}
+ 
+ 	if err := s.templates.Render(w, "compare_versions", data); err != nil {
+diff --git a/internal/server/static/cache-delete.js b/internal/server/static/cache-delete.js
+index d97d00e..b208eb9 100644
+--- a/internal/server/static/cache-delete.js
++++ b/internal/server/static/cache-delete.js
+@@ -11,11 +11,18 @@ document.querySelectorAll('.cache-delete').forEach(button => {
+             button.textContent = 'Click again to delete';
+             return;
+         }
+-        const errorBox = document.getElementById('cache-delete-error');
+-        let url = button.closest('[data-cache-url]').dataset.cacheUrl;
++        const group = button.closest('[data-cache-url]');
++        // The version page has an error line per group of files, the git
++        // repositories page one for the page.
++        const errorBox = group.querySelector('.cache-delete-error') || document.getElementById('cache-delete-error');
++        const params = new URLSearchParams();
+         if (button.dataset.filename) {
+-            url += '?filename=' + encodeURIComponent(button.dataset.filename);
++            params.set('filename', button.dataset.filename);
++        } else if (group.dataset.repository) {
++            params.set('repository', group.dataset.repository);
+         }
++        const query = params.toString();
++        const url = group.dataset.cacheUrl + (query ? '?' + query : '');
+         button.disabled = true;
+         button.textContent = 'Deleting…';
+         try {
+diff --git a/internal/server/templates/pages/browse_source.html b/internal/server/templates/pages/browse_source.html
+index e43324b..0b44cd8 100644
+--- a/internal/server/templates/pages/browse_source.html
++++ b/internal/server/templates/pages/browse_source.html
+@@ -12,7 +12,7 @@
+         <span>Browse Source</span>
+     </nav>
+     <h1 class="text-3xl font-bold">Browse Source</h1>
+-    <p class="text-gray-600 dark:text-gray-400">{{.PackageName}}@{{.Version}}</p>
++    <p class="text-gray-600 dark:text-gray-400">{{.PackageName}}@{{.Version}}{{if .Repository}} from repository <span class="font-mono">{{.Repository}}</span>{{end}}</p>
+ </div>
+ 
+ <div class="grid md:grid-cols-4 gap-6">
+@@ -55,6 +55,10 @@ const packageName = '{{.PackageName}}';
+ // used here: a version such as "release/1" or "v1?build" would otherwise change
+ // the request path rather than travel inside it.
+ const versionPath = '{{.EscapedVersion}}';
++// The named repository whose files are browsed, empty for the default
++// upstream's: both are cached under the same version.
++const repository = '{{.Repository}}';
++const repositoryParam = repository ? 'repository=' + encodeURIComponent(repository) : '';
+ let currentPath = '';
+ 
+ // Escape a string for safe interpolation into HTML attributes and content.
+@@ -68,7 +72,7 @@ function escapeHTML(str) {
+ // Load file tree for a directory
+ async function loadFileTree(path = '') {
+     try {
+-        const url = `/ui/api/browse/${ecosystem}/${packageName}/${versionPath}?path=${encodeURIComponent(path)}`;
++        const url = `/ui/api/browse/${ecosystem}/${packageName}/${versionPath}?path=${encodeURIComponent(path)}${repositoryParam ? '&' + repositoryParam : ''}`;
+         const response = await fetch(url);
+         if (!response.ok) throw new Error('Failed to load directory');
+ 
+@@ -141,7 +145,7 @@ function renderFileTree(files, basePath) {
+ async function loadFile(path) {
+     try {
+         const encodedPath = path.split('/').map(encodeURIComponent).join('/');
+-        const url = `/ui/api/browse/${ecosystem}/${packageName}/${versionPath}/file/${encodedPath}`;
++        const url = `/ui/api/browse/${ecosystem}/${packageName}/${versionPath}/file/${encodedPath}${repositoryParam ? '?' + repositoryParam : ''}`;
+         const response = await fetch(url);
+         if (!response.ok) throw new Error('Failed to load file');
+ 
+diff --git a/internal/server/templates/pages/compare_versions.html b/internal/server/templates/pages/compare_versions.html
+index 40e2aa6..12bd708 100644
+--- a/internal/server/templates/pages/compare_versions.html
++++ b/internal/server/templates/pages/compare_versions.html
+@@ -17,6 +17,7 @@
+         </svg>
+         <span class="font-mono text-green-600 dark:text-green-400">{{.ToVersion}}</span>
+     </div>
++    {{if .Repository}}<p class="mt-1 text-gray-600 dark:text-gray-400">from repository <span class="font-mono">{{.Repository}}</span></p>{{end}}
+ </div>
+ 
+ <!-- Loading State -->
+@@ -79,10 +80,14 @@ const packageName = '{{.PackageName}}';
+ // is used rather than the decoded text shown in the heading above.
+ const fromVersionPath = '{{.EscapedFromVersion}}';
+ const toVersionPath = '{{.EscapedToVersion}}';
++// The named repository whose files are compared, empty for the default
++// upstream's: both are cached under the same versions.
++const repository = '{{.Repository}}';
+ 
+ async function loadDiff() {
+     try {
+-        const url = `/ui/api/compare/${ecosystem}/${packageName}/${fromVersionPath}/${toVersionPath}`;
++        const url = `/ui/api/compare/${ecosystem}/${packageName}/${fromVersionPath}/${toVersionPath}` +
++            (repository ? '?repository=' + encodeURIComponent(repository) : '');
+         const response = await fetch(url);
+ 
+         if (!response.ok) {
+diff --git a/internal/server/templates/pages/version_show.html b/internal/server/templates/pages/version_show.html
+index ca5eaf8..5f40582 100644
+--- a/internal/server/templates/pages/version_show.html
++++ b/internal/server/templates/pages/version_show.html
+@@ -20,15 +20,18 @@
+     {{if .Package.LatestVersion.Valid}}
+     <p class="text-sm text-gray-600 dark:text-gray-400">Latest version: <span class="font-mono">{{.Package.LatestVersion.String}}</span></p>
+     {{end}}
+-    {{if .HasCachedArtifact}}
+-    <div class="mt-4">
+-        <a href="/ui/package/{{.Package.Ecosystem}}/{{.Package.Name}}/{{.Version.EscapedVersion}}/browse"
++    {{$browsable := false}}{{range .Artifacts}}{{if .Browsable}}{{$browsable = true}}{{end}}{{end}}
++    {{if $browsable}}
++    <div class="mt-4 flex flex-wrap gap-2">
++        {{range .Artifacts}}{{if .Browsable}}
++        <a href="/ui/package/{{$.Package.Ecosystem}}/{{$.Package.Name}}/{{$.Version.EscapedVersion}}/browse{{if .Repository}}?repository={{.Repository}}{{end}}"
+            class="inline-flex items-center px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition-colors">
+             <svg class="w-4 h-4 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"></path>
+             </svg>
+-            Browse Source Code
++            Browse Source Code{{if .Repository}} from {{.Repository}}{{end}}
+         </a>
++        {{end}}{{end}}
+     </div>
+     {{end}}
+ </div>
+@@ -71,20 +74,20 @@
+     {{end}}
+ </div>
+ 
+-{{if .Artifacts}}
+-<div class="bg-white dark:bg-gray-900 rounded-xl shadow-sm border border-gray-200 dark:border-gray-800"{{if .CacheDelete}} data-cache-url="/ui/api/cache/{{.Package.Ecosystem}}/{{.Package.Name}}/{{.Version.EscapedVersion}}"{{end}}>
++{{range .Artifacts}}
++<div class="mb-6 bg-white dark:bg-gray-900 rounded-xl shadow-sm border border-gray-200 dark:border-gray-800"{{if $.CacheDelete}} data-cache-url="/ui/api/cache/{{$.Package.Ecosystem}}/{{$.Package.Name}}/{{$.Version.EscapedVersion}}"{{if .Repository}} data-repository="{{.Repository}}"{{end}}{{end}}>
+     <div class="px-6 py-4 border-b border-gray-200 dark:border-gray-800 flex items-center justify-between gap-4">
+-        <h2 class="text-lg font-semibold">Artifacts ({{len .Artifacts}})</h2>
+-        {{if and .CacheDelete .HasDeletableArtifact}}
++        <h2 class="text-lg font-semibold">{{if .Repository}}Artifacts from repository <span class="font-mono">{{.Repository}}</span>{{else}}Artifacts{{end}} ({{len .Artifacts}})</h2>
++        {{if and $.CacheDelete .Deletable}}
+         <button type="button" class="cache-delete text-sm px-3 py-1.5 rounded-lg border border-red-300 text-red-700 hover:bg-red-50 dark:border-red-800 dark:text-red-400 dark:hover:bg-red-950" data-label="Delete all cached files">Delete all cached files</button>
+         {{end}}
+     </div>
+-    <p id="cache-delete-error" class="hidden px-6 py-3 text-sm text-red-700 dark:text-red-400 border-b border-gray-200 dark:border-gray-800"></p>
++    <p class="cache-delete-error hidden px-6 py-3 text-sm text-red-700 dark:text-red-400 border-b border-gray-200 dark:border-gray-800"></p>
+     <div class="divide-y divide-gray-200 dark:divide-gray-800">
+         {{range .Artifacts}}
+         <div class="px-6 py-4">
+             <div class="flex items-center justify-between mb-2">
+-                <div class="font-mono text-sm">{{.Filename}}</div>
++                <div class="font-mono text-sm">{{.UpstreamFilename}}</div>
+                 <div class="flex items-center gap-4 text-sm text-gray-500 dark:text-gray-400">
+                     {{if .Size.Valid}}<span>{{.Size.Int64}} bytes</span>{{end}}
+                     {{if gt .HitCount 0}}<span>{{.HitCount}} cache hits</span>{{end}}
+@@ -110,12 +113,12 @@
+         {{end}}
+     </div>
+ </div>
+-{{if .CacheDelete}}
+-<script src="/ui/static/cache-delete.js" defer></script>
+-{{end}}
+ {{else}}
+ <div class="bg-white dark:bg-gray-900 rounded-xl shadow-sm border border-gray-200 dark:border-gray-800 p-12 text-center text-gray-500 dark:text-gray-400">
+     No artifacts cached yet
+ </div>
+ {{end}}
++{{if and .CacheDelete .Artifacts}}
++<script src="/ui/static/cache-delete.js" defer></script>
++{{end}}
+ {{end}}
+diff --git a/internal/server/templates_test.go b/internal/server/templates_test.go
+index c6fa492..ee5d8ec 100644
+--- a/internal/server/templates_test.go
++++ b/internal/server/templates_test.go
+@@ -155,19 +155,22 @@ func TestTemplatesRenderAllPages(t *testing.T) {
+ 				PURL:        "pkg:npm/lodash@4.17.20",
+ 				PackagePURL: "pkg:npm/lodash",
+ 			},
+-			Artifacts: []database.Artifact{
+-				{
+-					VersionPURL: "pkg:npm/lodash@4.17.20",
+-					Filename:    "lodash-4.17.20.tgz",
+-					StoragePath: sql.NullString{String: "npm/lodash/4.17.20/lodash-4.17.20.tgz", Valid: true},
+-					Size:        sql.NullInt64{Int64: 1024, Valid: true},
+-					HitCount:    42,
+-				},
+-			},
+-			Vulnerabilities:   []database.Vulnerability{},
+-			IsOutdated:        true,
+-			LicenseCategory:   "permissive",
+-			HasCachedArtifact: true,
++			Artifacts: []ArtifactGroup{{
++				Artifacts: []VersionArtifact{{
++					Artifact: database.Artifact{
++						VersionPURL: "pkg:npm/lodash@4.17.20",
++						Filename:    "lodash-4.17.20.tgz",
++						StoragePath: sql.NullString{String: "npm/lodash/4.17.20/lodash-4.17.20.tgz", Valid: true},
++						Size:        sql.NullInt64{Int64: 1024, Valid: true},
++						HitCount:    42,
++					},
++					UpstreamFilename: "lodash-4.17.20.tgz",
++				}},
++				Browsable: true,
++			}},
++			Vulnerabilities: []database.Vulnerability{},
++			IsOutdated:      true,
++			LicenseCategory: "permissive",
+ 		}},
+ 		{"browse_source", BrowseSourceData{
+ 			Ecosystem:   "npm",
+diff --git a/internal/server/upstreams_ui.go b/internal/server/upstreams_ui.go
+index 5b72bae..6510144 100644
+--- a/internal/server/upstreams_ui.go
++++ b/internal/server/upstreams_ui.go
+@@ -1,8 +1,10 @@
+ package server
+ 
+ import (
++	"maps"
+ 	"net/http"
+ 	"net/url"
++	"slices"
+ 	"sort"
+ 	"strings"
+ 	"time"
+@@ -111,6 +113,22 @@ func upstreamEcosystems(baseURL string, u *config.UpstreamConfig) []UpstreamEcos
+ 		git[name] = upstream.URL
+ 	}
+ 	single := func(key, path, url string) upstreamSetting { return upstreamSetting{key: key, path: path, url: url} }
++	// repositories lists the named repositories of upstream.repositories
++	// that serve the ecosystem key, after its default upstreams.
++	repositories := func(key string) []upstreamSetting {
++		eco := config.RepositoryEcosystems[slices.IndexFunc(config.RepositoryEcosystems, func(e config.RepositoryEcosystem) bool { return e.Key == key })]
++		var settings []upstreamSetting
++		for _, name := range slices.Sorted(maps.Keys(u.Repositories)) {
++			repo := u.Repositories[name]
++			if repo[eco.Key] == "" {
++				continue
++			}
++			path := "/repo/" + name + "/" + key + "/"
++			field := "upstream.repositories." + name + "."
++			settings = append(settings, single(field+eco.Key, path, repo[eco.Key]), single(field+eco.DownloadKey, path, repo[eco.DownloadKey]))
++		}
++		return settings
++	}
+ 	named := func(key, path string, m map[string]string) upstreamSetting {
+ 		return upstreamSetting{key: key, path: path, named: m}
+ 	}
+@@ -119,7 +137,7 @@ func upstreamEcosystems(baseURL string, u *config.UpstreamConfig) []UpstreamEcos
+ 		settings  []upstreamSetting
+ 	}{
+ 		{"npm", "npm", []upstreamSetting{single("upstream.npm", "/npm/", u.NPM), named("upstream.npm_routes", "/npm/", u.NPMRoutes)}},
+-		{"Cargo", "cargo", []upstreamSetting{single("upstream.cargo", "/cargo/", u.Cargo), single("upstream.cargo_download", "/cargo/", u.CargoDownload)}},
++		{"Cargo", "cargo", append([]upstreamSetting{single("upstream.cargo", "/cargo/", u.Cargo), single("upstream.cargo_download", "/cargo/", u.CargoDownload)}, repositories("cargo")...)},
+ 		{"RubyGems", "gem", []upstreamSetting{single("upstream.gem", "/gem/", u.Gem)}},
+ 		{"Go", "golang", []upstreamSetting{
+ 			single("upstream.go", "/go/", u.Go),
+@@ -128,7 +146,7 @@ func upstreamEcosystems(baseURL string, u *config.UpstreamConfig) []UpstreamEcos
+ 		}},
+ 		{"Hex", "hex", []upstreamSetting{single("upstream.hex", "/hex/", u.Hex), single("upstream.hex_api", "/hex/", u.HexAPI)}},
+ 		{"pub.dev", "pub", []upstreamSetting{single("upstream.pub", "/pub/", u.Pub)}},
+-		{"PyPI", "pypi", []upstreamSetting{single("upstream.pypi", "/pypi/", u.PyPI), single("upstream.pypi_download", "/pypi/", u.PyPIDownload)}},
++		{"PyPI", "pypi", append([]upstreamSetting{single("upstream.pypi", "/pypi/", u.PyPI), single("upstream.pypi_download", "/pypi/", u.PyPIDownload)}, repositories("pypi")...)},
+ 		{"Maven", "maven", []upstreamSetting{
+ 			single("upstream.maven", "/maven/", u.Maven),
+ 			named("upstream.maven_repositories", "/maven/{name}/", u.MavenRepositories),
+diff --git a/internal/server/upstreams_ui_test.go b/internal/server/upstreams_ui_test.go
+index c8b91d0..857ef66 100644
+--- a/internal/server/upstreams_ui_test.go
++++ b/internal/server/upstreams_ui_test.go
+@@ -280,3 +280,46 @@ func section(t *testing.T, body, marker string) string {
+ 	}
+ 	return rest
+ }
++
++func TestUpstreamEcosystemsListNamedRepositories(t *testing.T) {
++	u := config.Default().Upstream
++	u.Repositories = map[string]config.RepositoryUpstreams{
++		"zeta": {"cargo": "https://cargo.zeta.example/index", "cargo_download": "https://crates.zeta.example"},
++		"corp": {
++			"cargo": "https://cargo.corp.example/index", "cargo_download": "https://crates.corp.example",
++			"pypi": "https://pypi.corp.example", "pypi_download": "https://files.corp.example",
++		},
++	}
++	var cargo, pypi []UpstreamRow
++	for _, e := range upstreamEcosystems("http://proxy.test", &u) {
++		switch e.Key {
++		case "cargo":
++			cargo = e.Upstreams
++		case "pypi":
++			pypi = e.Upstreams
++		}
++	}
++	// The default upstreams first, then each repository's by name.
++	want := []UpstreamRow{
++		{Setting: "upstream.cargo", Path: "http://proxy.test/cargo/", host: "index.crates.io"},
++		{Setting: "upstream.cargo_download", Path: "http://proxy.test/cargo/", host: "static.crates.io"},
++		{Setting: "upstream.repositories.corp.cargo", Path: "http://proxy.test/repo/corp/cargo/", host: "cargo.corp.example"},
++		{Setting: "upstream.repositories.corp.cargo_download", Path: "http://proxy.test/repo/corp/cargo/", host: "crates.corp.example"},
++		{Setting: "upstream.repositories.zeta.cargo", Path: "http://proxy.test/repo/zeta/cargo/", host: "cargo.zeta.example"},
++		{Setting: "upstream.repositories.zeta.cargo_download", Path: "http://proxy.test/repo/zeta/cargo/", host: "crates.zeta.example"},
++	}
++	if !slices.Equal(cargo, want) {
++		t.Errorf("cargo rows = %+v\nwant %+v", cargo, want)
++	}
++	// zeta serves no PyPI index.
++	var settings []string
++	for _, row := range pypi {
++		settings = append(settings, row.Setting)
++	}
++	if want := []string{"upstream.pypi", "upstream.pypi_download", "upstream.repositories.corp.pypi", "upstream.repositories.corp.pypi_download"}; !slices.Equal(settings, want) {
++		t.Errorf("pypi rows = %v, want %v", settings, want)
++	}
++	if !slices.Contains(upstreamHosts(&u), "crates.zeta.example") {
++		t.Error("a repository's upstream hosts aren't tracked for its status")
++	}
++}
