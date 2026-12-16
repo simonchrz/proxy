@@ -1,0 +1,1024 @@
+From b7ff7f2eb4c55350d38fe374dd5a820ea293ec7d Mon Sep 17 00:00:00 2001
+From: Simon Chrzanowski <simonch@gmx.de>
+Date: Wed, 16 Dec 2026 08:02:33 +0000
+Subject: [PATCH] Hold the database behind a Store interface
+
+Proxy.DB was a *database.DB, so the handlers could reach any of its
+methods and raw SQL, and nothing said which records they depend on.
+It is now a handler.Store listing the 35 operations the handlers use,
+grouped by artifacts, pushed artifacts, cached metadata, publish times,
+container image records and fetch leases. *database.DB implements it
+unchanged; another implementation only has to implement these.
+
+NewProxy still takes a *database.DB and leaves DB nil for a nil one, as
+a nil pointer in the interface would not compare equal to nil and the
+checks that skip recording without a database would miss it. Tests
+that read or write beyond the Store reach the database through dbOf.
+
+With #977, #978 and #979 this is the last part of step 3 of #501 named
+in the issue thread.
+---
+ internal/handler/artifact_acquire_test.go     |  4 +-
+ internal/handler/artifact_open_test.go        | 20 +++++-
+ internal/handler/chef_cooldown_test.go        | 10 +--
+ internal/handler/composer_advisories_test.go  |  2 +-
+ .../handler/composer_download_lookup_test.go  |  4 +-
+ internal/handler/container_image_refs_test.go | 10 +--
+ internal/handler/container_image_tags_test.go | 10 +--
+ .../container_manifest_revalidate_test.go     |  4 +-
+ internal/handler/container_mirror_test.go     | 16 ++---
+ internal/handler/cooldown_withheld_test.go    | 28 ++++----
+ .../handler/download_cooldown_cache_test.go   |  4 +-
+ internal/handler/download_cooldown_test.go    |  2 +-
+ internal/handler/fetch_path_test.go           |  2 +-
+ internal/handler/git_lfs_test.go              |  2 +-
+ internal/handler/git_offline_test.go          |  2 +-
+ internal/handler/go_case_test.go              |  6 +-
+ internal/handler/handler.go                   | 18 ++++--
+ internal/handler/handler_test.go              |  2 +-
+ internal/handler/helm_test.go                 |  2 +-
+ internal/handler/hex_signing_test.go          |  2 +-
+ internal/handler/hosted_test.go               |  6 +-
+ internal/handler/maven_cooldown_test.go       |  8 +--
+ .../handler/metadata_dates_upgrade_test.go    |  4 +-
+ internal/handler/metadata_relay_test.go       |  2 +-
+ internal/handler/metadata_validators_test.go  |  2 +-
+ internal/handler/npm_integrity_test.go        |  2 +-
+ internal/handler/npm_refresh_test.go          |  2 +-
+ internal/handler/pypi_digest_test.go          |  2 +-
+ internal/handler/pypi_request_cache_test.go   | 10 +--
+ internal/handler/stale_cache_test.go          |  4 +-
+ internal/handler/store.go                     | 64 +++++++++++++++++++
+ internal/handler/stream_artifacts_test.go     |  2 +-
+ internal/handler/swift_cooldown_test.go       |  4 +-
+ internal/handler/terraform_test.go            |  4 +-
+ 34 files changed, 178 insertions(+), 88 deletions(-)
+ create mode 100644 internal/handler/store.go
+
+diff --git a/internal/handler/artifact_acquire_test.go b/internal/handler/artifact_acquire_test.go
+index 6d13cbd..d63ddbd 100644
+--- a/internal/handler/artifact_acquire_test.go
++++ b/internal/handler/artifact_acquire_test.go
+@@ -22,7 +22,7 @@ func acquireDemo(ctx context.Context, proxy *Proxy, req ArtifactRequest) (*Appro
+ 
+ func hitCount(t *testing.T, proxy *Proxy) int64 {
+ 	t.Helper()
+-	art, err := proxy.DB.GetArtifact(purl.MakePURLString("npm", "demo", "1.0.0"), "demo-1.0.0.tgz")
++	art, err := dbOf(proxy).GetArtifact(purl.MakePURLString("npm", "demo", "1.0.0"), "demo-1.0.0.tgz")
+ 	if err != nil || art == nil {
+ 		t.Fatalf("artifact record = %v, %v", art, err)
+ 	}
+@@ -72,7 +72,7 @@ func TestAcquireFetchesOnMissWithoutOpening(t *testing.T) {
+ 	if store.opens != 0 {
+ 		t.Errorf("%d opens; Acquire delivers nothing", store.opens)
+ 	}
+-	if got := recordedStoragePath(t, proxy.DB, purl.MakePURLString("npm", "demo", "1.0.0"), "demo-1.0.0.tgz"); got != a.StoragePath {
++	if got := recordedStoragePath(t, dbOf(proxy), purl.MakePURLString("npm", "demo", "1.0.0"), "demo-1.0.0.tgz"); got != a.StoragePath {
+ 		t.Errorf("recorded at %q, Acquire returned %q", got, a.StoragePath)
+ 	}
+ 	if got := openAndRead(t, proxy, a); got != openTestContent {
+diff --git a/internal/handler/artifact_open_test.go b/internal/handler/artifact_open_test.go
+index 64e40ca..9db42a8 100644
+--- a/internal/handler/artifact_open_test.go
++++ b/internal/handler/artifact_open_test.go
+@@ -147,7 +147,7 @@ func TestOpenCorruptObjectIsDiscarded(t *testing.T) {
+ 	if _, err := readAll(t, res.Reader); err == nil {
+ 		t.Error("tampered bytes read without an error")
+ 	}
+-	if cached, _ := cachedArtifact(proxy.DB, purl.MakePURLString("npm", "demo", ""), a.Artifact.PURL, a.Artifact.Filename); cached != nil {
++	if cached, _ := cachedArtifact(dbOf(proxy), purl.MakePURLString("npm", "demo", ""), a.Artifact.PURL, a.Artifact.Filename); cached != nil {
+ 		t.Error("corrupt artifact still cached")
+ 	}
+ }
+@@ -194,3 +194,21 @@ func TestLocalArtifactMissGoesByTheLookup(t *testing.T) {
+ 		t.Error("no lookup: err = nil, want the failed lookup against the closed database")
+ 	}
+ }
++
++// dbOf returns the database behind a test proxy, for what a test reads or
++// writes beyond the Store the handlers use.
++func dbOf(p *Proxy) *database.DB {
++	return p.DB.(*database.DB)
++}
++
++// A proxy built without a database has a nil DB, so the checks that skip
++// recording for it still see none.
++func TestNewProxyWithoutDatabase(t *testing.T) {
++	if p := NewProxy(nil, nil, nil, nil, nil); p.DB != nil {
++		t.Errorf("NewProxy(nil).DB = %#v, want nil", p.DB)
++	}
++	var db *database.DB
++	if p := NewProxy(db, nil, nil, nil, nil); p.DB != nil {
++		t.Errorf("NewProxy with a nil *database.DB: DB = %#v, want nil", p.DB)
++	}
++}
+diff --git a/internal/handler/chef_cooldown_test.go b/internal/handler/chef_cooldown_test.go
+index 5916972..903b4e3 100644
+--- a/internal/handler/chef_cooldown_test.go
++++ b/internal/handler/chef_cooldown_test.go
+@@ -246,7 +246,7 @@ func TestChefCooldownFiltersUniverse(t *testing.T) {
+ 	if got := s.count("/api/v1/cookbooks/apt/versions/2.0.0"); got != 0 {
+ 		t.Errorf("apt 2.0.0 read %d times: apt was updated before the cooldown", got)
+ 	}
+-	assertWithheldRecorded(t, proxy.DB, "chef", "nginx", "1.1.0", s.now.Add(-time.Hour))
++	assertWithheldRecorded(t, dbOf(proxy), "chef", "nginx", "1.1.0", s.now.Add(-time.Hour))
+ }
+ 
+ func TestChefCooldownReadsTheListingAgainForEachFilter(t *testing.T) {
+@@ -449,13 +449,13 @@ func TestChefCooldownStoresTimesAndRecordsRefusals(t *testing.T) {
+ 	if got := s.count("/api/v1/cookbooks/nginx/versions/1.1.0"); got != 1 {
+ 		t.Errorf("1.1.0 read %d times, want once: its time is stored", got)
+ 	}
+-	assertWithheldRecorded(t, proxy.DB, "chef", "nginx", "1.1.0", s.now.Add(-time.Hour))
++	assertWithheldRecorded(t, dbOf(proxy), "chef", "nginx", "1.1.0", s.now.Add(-time.Hour))
+ 
+ 	// A version out of cooldown has its time stored too.
+ 	if w := chefGet(t, h, "/api/v1/cookbooks/nginx/versions/1.0.0"); w.Code != http.StatusOK {
+ 		t.Fatalf("1.0.0 status = %d", w.Code)
+ 	}
+-	ver, err := proxy.DB.GetVersionByPURL("pkg:chef/nginx@1.0.0")
++	ver, err := dbOf(proxy).GetVersionByPURL("pkg:chef/nginx@1.0.0")
+ 	if err != nil || ver == nil || !ver.PublishedAt.Valid || !ver.PublishedAt.Time.Equal(s.now.Add(-30*24*time.Hour)) {
+ 		t.Errorf("1.0.0 row = %+v, %v; want its publish time", ver, err)
+ 	}
+@@ -578,11 +578,11 @@ func TestChefCooldownKeepsTimesPerUpstream(t *testing.T) {
+ 		t.Errorf("1.1.0 read %d times, want once: its time is stored for this upstream", got)
+ 	}
+ 	// Nor does the package page get this upstream's times.
+-	ver, err := proxy.DB.GetVersionByPURL("pkg:chef/nginx@1.1.0")
++	ver, err := dbOf(proxy).GetVersionByPURL("pkg:chef/nginx@1.1.0")
+ 	if err != nil || ver == nil || !ver.PublishedAt.Time.Equal(s.now.Add(-300*24*time.Hour)) {
+ 		t.Errorf("default upstream's row = %+v, %v; want it unchanged", ver, err)
+ 	}
+-	if pkg, err := proxy.DB.GetPackageByEcosystemName("chef", "nginx"); err != nil || pkg != nil {
++	if pkg, err := dbOf(proxy).GetPackageByEcosystemName("chef", "nginx"); err != nil || pkg != nil {
+ 		t.Errorf("package row = %+v, %v; want none recorded for another upstream", pkg, err)
+ 	}
+ }
+diff --git a/internal/handler/composer_advisories_test.go b/internal/handler/composer_advisories_test.go
+index 097d8cc..6c1c665 100644
+--- a/internal/handler/composer_advisories_test.go
++++ b/internal/handler/composer_advisories_test.go
+@@ -286,7 +286,7 @@ func TestComposerServiceIndexMalformedRefreshKeepsLastGood(t *testing.T) {
+ 				if stored, err = h.proxy.DB.GetMetadataCache("composer", cacheKey); err != nil || stored == nil {
+ 					t.Fatalf("packages.json not cached: %v, %v", stored, err)
+ 				}
+-				expireMetadata(t, h.proxy.DB, "composer", cacheKey)
++				expireMetadata(t, dbOf(h.proxy), "composer", cacheKey)
+ 			}
+ 
+ 			upstream.malformed.Store(true)
+diff --git a/internal/handler/composer_download_lookup_test.go b/internal/handler/composer_download_lookup_test.go
+index 8464a4f..6647ee8 100644
+--- a/internal/handler/composer_download_lookup_test.go
++++ b/internal/handler/composer_download_lookup_test.go
+@@ -192,7 +192,7 @@ func TestComposerDownloadLookupUpstreamError(t *testing.T) {
+ // storedPublishTime returns the publish time recorded for v/p at version.
+ func (u *composerLookupUpstream) storedPublishTime(t *testing.T, version string) (time.Time, bool) {
+ 	t.Helper()
+-	ver, err := u.proxy.DB.GetVersionByPURL(canonicalVersionPURL("composer", "v/p", version))
++	ver, err := dbOf(u.proxy).GetVersionByPURL(canonicalVersionPURL("composer", "v/p", version))
+ 	if err != nil {
+ 		t.Fatalf("reading versions row: %v", err)
+ 	}
+@@ -287,7 +287,7 @@ func TestComposerCachedReleaseWithoutStoredTime(t *testing.T) {
+ 	u := setupComposerLookup(t, false, "1.0.0")
+ 	u.published["1.0.0"] = time.Now().Add(-1 * time.Hour)
+ 	u.download(t, "1.0.0")
+-	if _, err := u.proxy.DB.Exec(`UPDATE versions SET published_at = NULL`); err != nil {
++	if _, err := dbOf(u.proxy).Exec(`UPDATE versions SET published_at = NULL`); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 
+diff --git a/internal/handler/container_image_refs_test.go b/internal/handler/container_image_refs_test.go
+index 1460fff..9f7de0e 100644
+--- a/internal/handler/container_image_refs_test.go
++++ b/internal/handler/container_image_refs_test.go
+@@ -27,7 +27,7 @@ func pullImageManifest(t *testing.T, h *ContainerHandler, reference string) {
+ // newestImageDigests returns what the newest image of the repository needs.
+ func newestImageDigests(t *testing.T, h *ContainerHandler) map[string]struct{} {
+ 	t.Helper()
+-	digests, err := h.proxy.DB.NewestImageDigests(canonicalPackagePURL("oci", imageRefsRepo), 1)
++	digests, err := dbOf(h.proxy).NewestImageDigests(canonicalPackagePURL("oci", imageRefsRepo), 1)
+ 	if err != nil {
+ 		t.Fatalf("NewestImageDigests: %v", err)
+ 	}
+@@ -36,7 +36,7 @@ func newestImageDigests(t *testing.T, h *ContainerHandler) map[string]struct{} {
+ 
+ func imageTaggedAt(t *testing.T, h *ContainerHandler, digest string) (time.Time, bool) {
+ 	t.Helper()
+-	at, ok, _, err := h.proxy.DB.ImageManifestState(canonicalPackagePURL("oci", imageRefsRepo), digest)
++	at, ok, _, err := dbOf(h.proxy).ImageManifestState(canonicalPackagePURL("oci", imageRefsRepo), digest)
+ 	if err != nil {
+ 		t.Fatalf("ImageManifestState: %v", err)
+ 	}
+@@ -114,7 +114,7 @@ func TestContainerPullAgainMovesTagTimeForward(t *testing.T) {
+ 		t.Run(method, func(t *testing.T) {
+ 			h, _, image := imageRefsHandler(t)
+ 			pullImageManifest(t, h, "single")
+-			db := h.proxy.DB
++			db := dbOf(h.proxy)
+ 			if _, err := db.Exec(db.Rebind("UPDATE image_manifests SET tagged_at = ?"), 1000); err != nil {
+ 				t.Fatal(err)
+ 			}
+@@ -142,7 +142,7 @@ func TestContainerMovedTagMakesTheNewImageNewest(t *testing.T) {
+ 	if _, ok := newestImageDigests(t, h)[image.singleLayer]; !ok {
+ 		t.Fatalf("layer of the first image is not kept")
+ 	}
+-	db := h.proxy.DB
++	db := dbOf(h.proxy)
+ 	if _, err := db.Exec(db.Rebind("UPDATE image_manifests SET tagged_at = ?"), 1000); err != nil {
+ 		t.Fatal(err)
+ 	}
+@@ -179,7 +179,7 @@ func TestMirrorImageRecordsWhatAnImageReferences(t *testing.T) {
+ 	}
+ 
+ 	// A later run that finds the tag unchanged still moves its time forward.
+-	db := h.proxy.DB
++	db := dbOf(h.proxy)
+ 	if _, err := db.Exec(db.Rebind("UPDATE image_manifests SET tagged_at = ? WHERE tagged_at > 0"), 1000); err != nil {
+ 		t.Fatal(err)
+ 	}
+diff --git a/internal/handler/container_image_tags_test.go b/internal/handler/container_image_tags_test.go
+index 1f381ce..5495f9d 100644
+--- a/internal/handler/container_image_tags_test.go
++++ b/internal/handler/container_image_tags_test.go
+@@ -34,7 +34,7 @@ func requestTagManifest(t *testing.T, h *ContainerHandler, method, reference str
+ 
+ func imageTags(t *testing.T, h *ContainerHandler) map[string]database.ImageTag {
+ 	t.Helper()
+-	tags, err := h.proxy.DB.ImageTags(canonicalPackagePURL("oci", imageTagsRepo), 100)
++	tags, err := dbOf(h.proxy).ImageTags(canonicalPackagePURL("oci", imageTagsRepo), 100)
+ 	if err != nil {
+ 		t.Fatalf("ImageTags: %v", err)
+ 	}
+@@ -85,7 +85,7 @@ func TestContainerPullOfReferrersTagRecordsNoTag(t *testing.T) {
+ func TestContainerStaleManifestKeepsTagTime(t *testing.T) {
+ 	h, registry, _ := imageTagsHandler(t)
+ 	requestTagManifest(t, h, http.MethodGet, "multi")
+-	db := h.proxy.DB
++	db := dbOf(h.proxy)
+ 	if _, err := db.Exec(db.Rebind("UPDATE image_tags SET seen_at = ?"), 1000); err != nil {
+ 		t.Fatal(err)
+ 	}
+@@ -132,7 +132,7 @@ func TestContainerPullRecordsWhatImagesContain(t *testing.T) {
+ 		"unpulled layer": {image.amd64Layer, nil},
+ 		"unknown":        {"sha256:" + strings.Repeat("0", 64), nil},
+ 	} {
+-		got, err := h.proxy.DB.ImageTagsContaining(canonicalPackagePURL("oci", imageTagsRepo), tt.digest, 10)
++		got, err := dbOf(h.proxy).ImageTagsContaining(canonicalPackagePURL("oci", imageTagsRepo), tt.digest, 10)
+ 		if err != nil {
+ 			t.Fatal(err)
+ 		}
+@@ -150,7 +150,7 @@ func TestMirrorImageRecordsWhatImagesContain(t *testing.T) {
+ 	if _, err := h.MirrorImage(context.Background(), ref, nil); err != nil {
+ 		t.Fatalf("MirrorImage: %v", err)
+ 	}
+-	got, err := h.proxy.DB.ImageTagsContaining(canonicalPackagePURL("oci", imageTagsRepo), image.amd64Layer, 10)
++	got, err := dbOf(h.proxy).ImageTagsContaining(canonicalPackagePURL("oci", imageTagsRepo), image.amd64Layer, 10)
+ 	if err != nil || !slices.Equal(got, []string{"multi"}) {
+ 		t.Errorf("tags containing the amd64 layer after a mirror run = %v, %v; want multi", got, err)
+ 	}
+@@ -161,7 +161,7 @@ func TestMirrorImageRecordsWhatImagesContain(t *testing.T) {
+ func TestContainerCachedPullWritesNoTag(t *testing.T) {
+ 	h, _, _ := imageTagsHandler(t)
+ 	h.proxy.MetadataTTL = time.Hour
+-	db := h.proxy.DB
++	db := dbOf(h.proxy)
+ 	if _, err := db.Exec(`CREATE TABLE tag_writes (n INTEGER)`); err != nil {
+ 		t.Fatal(err)
+ 	}
+diff --git a/internal/handler/container_manifest_revalidate_test.go b/internal/handler/container_manifest_revalidate_test.go
+index ad0c5c7..254a585 100644
+--- a/internal/handler/container_manifest_revalidate_test.go
++++ b/internal/handler/container_manifest_revalidate_test.go
+@@ -566,10 +566,10 @@ func TestContainerHandler_HeadThenDigestWithinTTL(t *testing.T) {
+ // no body. A view calls the counter only when that row's digest is selected.
+ func observeResolutionReads(t *testing.T, h *ContainerHandler, fn string) {
+ 	t.Helper()
+-	if _, err := h.proxy.DB.Exec(`ALTER TABLE metadata_cache RENAME TO observed_metadata_cache`); err != nil {
++	if _, err := dbOf(h.proxy).Exec(`ALTER TABLE metadata_cache RENAME TO observed_metadata_cache`); err != nil {
+ 		t.Fatal(err)
+ 	}
+-	_, err := h.proxy.DB.Exec(`CREATE VIEW metadata_cache AS SELECT
++	_, err := dbOf(h.proxy).Exec(`CREATE VIEW metadata_cache AS SELECT
+ 		id, ecosystem, name, storage_path, etag, link, content_type, content_encoding,
+ 		CASE WHEN ecosystem = 'oci-manifest-tag' THEN ` + fn + `(content_digest) ELSE content_digest END AS content_digest,
+ 		upstream_url, size, last_modified, fetched_at, last_accessed_at, created_at, updated_at
+diff --git a/internal/handler/container_mirror_test.go b/internal/handler/container_mirror_test.go
+index 69a19b5..572ffe3 100644
+--- a/internal/handler/container_mirror_test.go
++++ b/internal/handler/container_mirror_test.go
+@@ -483,7 +483,7 @@ func TestMirrorImageCountsNoCacheHits(t *testing.T) {
+ 	}
+ 	var hits int
+ 	var lastAccess sql.NullString
+-	if err := proxy.DB.QueryRow("SELECT COALESCE(SUM(hit_count), 0), MAX(last_accessed_at) FROM artifacts").Scan(&hits, &lastAccess); err != nil {
++	if err := dbOf(proxy).QueryRow("SELECT COALESCE(SUM(hit_count), 0), MAX(last_accessed_at) FROM artifacts").Scan(&hits, &lastAccess); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	if _, err := h.MirrorImage(context.Background(), ref, nil); err != nil {
+@@ -491,7 +491,7 @@ func TestMirrorImageCountsNoCacheHits(t *testing.T) {
+ 	}
+ 	var hitsAfter int
+ 	var lastAccessAfter sql.NullString
+-	if err := proxy.DB.QueryRow("SELECT COALESCE(SUM(hit_count), 0), MAX(last_accessed_at) FROM artifacts").Scan(&hitsAfter, &lastAccessAfter); err != nil {
++	if err := dbOf(proxy).QueryRow("SELECT COALESCE(SUM(hit_count), 0), MAX(last_accessed_at) FROM artifacts").Scan(&hitsAfter, &lastAccessAfter); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	if hitsAfter != hits || lastAccessAfter != lastAccess {
+@@ -512,22 +512,22 @@ func TestMirrorImageKeepsCachedBlobsFromRetention(t *testing.T) {
+ 		t.Fatalf("first MirrorImage: %v", err)
+ 	}
+ 	old := time.Now().Add(-30 * 24 * time.Hour).UTC()
+-	if _, err := proxy.DB.Exec(proxy.DB.Rebind("UPDATE artifacts SET fetched_at = ?, last_accessed_at = ?"), old, old); err != nil {
++	if _, err := dbOf(proxy).Exec(dbOf(proxy).Rebind("UPDATE artifacts SET fetched_at = ?, last_accessed_at = ?"), old, old); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	cutoff := time.Now().Add(-14 * 24 * time.Hour)
+-	maxID, err := proxy.DB.MaxArtifactID()
++	maxID, err := dbOf(proxy).MaxArtifactID()
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+-	if candidates, err := proxy.DB.GetRetentionCandidates(0, maxID, cutoff); err != nil || len(candidates) == 0 {
++	if candidates, err := dbOf(proxy).GetRetentionCandidates(0, maxID, cutoff); err != nil || len(candidates) == 0 {
+ 		t.Fatalf("before the second run: %d candidates, err %v; want the aged blobs", len(candidates), err)
+ 	}
+ 
+ 	if _, err := h.MirrorImage(context.Background(), ref, nil); err != nil {
+ 		t.Fatalf("second MirrorImage: %v", err)
+ 	}
+-	candidates, err := proxy.DB.GetRetentionCandidates(0, maxID, cutoff)
++	candidates, err := dbOf(proxy).GetRetentionCandidates(0, maxID, cutoff)
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+@@ -546,7 +546,7 @@ func TestMirrorImageRefetchesBlobMissingFromStorage(t *testing.T) {
+ 		t.Fatalf("first MirrorImage: %v", err)
+ 	}
+ 	var path string
+-	if err := proxy.DB.QueryRow("SELECT storage_path FROM artifacts WHERE filename = ?", image.amd64Layer).Scan(&path); err != nil {
++	if err := dbOf(proxy).QueryRow("SELECT storage_path FROM artifacts WHERE filename = ?", image.amd64Layer).Scan(&path); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	if err := proxy.Storage.Delete(context.Background(), path); err != nil {
+@@ -583,7 +583,7 @@ func TestMirrorImageRefetchesBlobWhoseCheckFails(t *testing.T) {
+ 		t.Fatalf("first MirrorImage: %v", err)
+ 	}
+ 	var path string
+-	if err := proxy.DB.QueryRow("SELECT storage_path FROM artifacts WHERE filename = ?", image.amd64Layer).Scan(&path); err != nil {
++	if err := dbOf(proxy).QueryRow("SELECT storage_path FROM artifacts WHERE filename = ?", image.amd64Layer).Scan(&path); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	if err := proxy.Storage.Delete(context.Background(), path); err != nil {
+diff --git a/internal/handler/cooldown_withheld_test.go b/internal/handler/cooldown_withheld_test.go
+index 9f327ae..9740be5 100644
+--- a/internal/handler/cooldown_withheld_test.go
++++ b/internal/handler/cooldown_withheld_test.go
+@@ -173,7 +173,7 @@ func TestGoListRecordsWithheldVersions(t *testing.T) {
+ 	if w := goGet(h, "/example.com/mod/@v/list"); w.Code != http.StatusOK {
+ 		t.Fatalf("status = %d", w.Code)
+ 	}
+-	assertPackageRow(t, proxy.DB, "golang", "example.com/mod")
++	assertPackageRow(t, dbOf(proxy), "golang", "example.com/mod")
+ }
+ 
+ // A .info request for a version in cooldown is refused, and the version is
+@@ -184,11 +184,11 @@ func TestGoRefusedInfoRecordsWithheldVersion(t *testing.T) {
+ 	if w := goGet(h, "/example.com/mod/@v/v1.1.0.info"); w.Code != http.StatusForbidden {
+ 		t.Fatalf("status = %d, want 403", w.Code)
+ 	}
+-	ver, err := proxy.DB.GetVersionByPURL(canonicalVersionPURL("golang", "example.com/mod", "v1.1.0"))
++	ver, err := dbOf(proxy).GetVersionByPURL(canonicalVersionPURL("golang", "example.com/mod", "v1.1.0"))
+ 	if err != nil || ver == nil || !ver.PublishedAt.Valid {
+ 		t.Fatalf("version = %v, %v; want it stored with its publish time", ver, err)
+ 	}
+-	assertPackageRow(t, proxy.DB, "golang", "example.com/mod")
++	assertPackageRow(t, dbOf(proxy), "golang", "example.com/mod")
+ }
+ 
+ func assertPackageRow(t *testing.T, db *database.DB, ecosystem, name string) {
+@@ -205,7 +205,7 @@ func TestMavenMetadataRecordsWithheldVersions(t *testing.T) {
+ 		t.Fatalf("status = %d: %s", w.Code, w.Body)
+ 	}
+ 	for _, v := range []string{"2.0", "2.1"} {
+-		assertWithheldRecorded(t, proxy.DB, "maven", "com.example:lib", v, u.times[v].UTC().Truncate(time.Second))
++		assertWithheldRecorded(t, dbOf(proxy), "maven", "com.example:lib", v, u.times[v].UTC().Truncate(time.Second))
+ 	}
+ }
+ 
+@@ -252,8 +252,8 @@ func TestPyPISimpleRecordsWithheldVersions(t *testing.T) {
+ 	if w.Code != http.StatusOK {
+ 		t.Fatalf("status = %d: %s", w.Code, w.Body)
+ 	}
+-	assertWithheldRecorded(t, proxy.DB, "pypi", "ruff", "2.0.0", recent)
+-	assertNotRecorded(t, proxy.DB, "pypi", "ruff", "1.0.0")
++	assertWithheldRecorded(t, dbOf(proxy), "pypi", "ruff", "2.0.0", recent)
++	assertNotRecorded(t, dbOf(proxy), "pypi", "ruff", "1.0.0")
+ }
+ 
+ // The JSON API filters releases on its own path, so a client that reads it
+@@ -282,8 +282,8 @@ func TestPyPIJSONRecordsWithheldVersions(t *testing.T) {
+ 		t.Fatalf("2.0.0 was served although it is in cooldown")
+ 	}
+ 	// A release's time is its newest file's.
+-	assertWithheldRecorded(t, proxy.DB, "pypi", "ruff", "2.0.0", recent)
+-	assertNotRecorded(t, proxy.DB, "pypi", "ruff", "1.0.0")
++	assertWithheldRecorded(t, dbOf(proxy), "pypi", "ruff", "2.0.0", recent)
++	assertNotRecorded(t, dbOf(proxy), "pypi", "ruff", "1.0.0")
+ }
+ 
+ // A release's time is its newest file's, and files can be added to a release
+@@ -307,10 +307,10 @@ func TestPyPIWithheldReleaseKeepsItsNewestUploadTime(t *testing.T) {
+ 	}
+ 
+ 	get()
+-	assertWithheldRecorded(t, proxy.DB, "pypi", "ruff", "2.0.0", first)
++	assertWithheldRecorded(t, dbOf(proxy), "pypi", "ruff", "2.0.0", first)
+ 	files = append(files, `{"filename":"ruff-2.0.0-py3-none-any.whl","url":"https://files.pythonhosted.org/packages/ef/ruff-2.0.0-py3-none-any.whl","upload_time_iso_8601":"`+added.Format(time.RFC3339)+`"}`)
+ 	get()
+-	assertWithheldRecorded(t, proxy.DB, "pypi", "ruff", "2.0.0", added)
++	assertWithheldRecorded(t, dbOf(proxy), "pypi", "ruff", "2.0.0", added)
+ }
+ 
+ // The simple index and the version JSON also keep the newest upload time.
+@@ -349,10 +349,10 @@ func TestPyPIWithheldReleaseKeepsItsNewestUploadTimeOnEveryPath(t *testing.T) {
+ 				}
+ 			}
+ 			get()
+-			assertWithheldRecorded(t, proxy.DB, "pypi", "ruff", "2.0.0", first)
++			assertWithheldRecorded(t, dbOf(proxy), "pypi", "ruff", "2.0.0", first)
+ 			times = append(times, added)
+ 			get()
+-			assertWithheldRecorded(t, proxy.DB, "pypi", "ruff", "2.0.0", added)
++			assertWithheldRecorded(t, dbOf(proxy), "pypi", "ruff", "2.0.0", added)
+ 		})
+ 	}
+ }
+@@ -373,7 +373,7 @@ func TestPyPIDownloadKeepsTheNewerStoredUploadTime(t *testing.T) {
+ 	if inCooldown, err := h.versionInCooldown(req, "ruff", "2.0.0", nil); err != nil || !inCooldown {
+ 		t.Fatalf("versionInCooldown = %v, %v; want true", inCooldown, err)
+ 	}
+-	assertWithheldRecorded(t, proxy.DB, "pypi", "ruff", "2.0.0", newer)
++	assertWithheldRecorded(t, dbOf(proxy), "pypi", "ruff", "2.0.0", newer)
+ }
+ 
+ // A download that read an upload time out of cooldown is still refused when
+@@ -413,7 +413,7 @@ func TestPyPIVersionJSONRecordsWithheldVersion(t *testing.T) {
+ 	if strings.Contains(w.Body.String(), "ruff-2.0.0.tar.gz") {
+ 		t.Fatalf("the files of 2.0.0 were served although it is in cooldown")
+ 	}
+-	assertWithheldRecorded(t, proxy.DB, "pypi", "ruff", "2.0.0", recent)
++	assertWithheldRecorded(t, dbOf(proxy), "pypi", "ruff", "2.0.0", recent)
+ }
+ 
+ // The NuGet listing and the registration each find the held back version.
+diff --git a/internal/handler/download_cooldown_cache_test.go b/internal/handler/download_cooldown_cache_test.go
+index d51b862..30eb303 100644
+--- a/internal/handler/download_cooldown_cache_test.go
++++ b/internal/handler/download_cooldown_cache_test.go
+@@ -12,7 +12,7 @@ import (
+ func TestGemDownloadSharesPublishTimeMetadata(t *testing.T) {
+ 	u, proxy, h := gemCacheSetup(t)
+ 	wantStatus(t, serveGet(t, h, gemInfoPath), http.StatusOK, "")
+-	seedPackage(t, proxy.DB, proxy.Storage.(*mockStorage), "gem", "testgem", "1.0.0", "testgem-1.0.0.gem", "gem bytes")
++	seedPackage(t, dbOf(proxy), proxy.Storage.(*mockStorage), "gem", "testgem", "1.0.0", "testgem-1.0.0.gem", "gem bytes")
+ 	wantStatus(t, serveGet(t, h, "/gems/testgem-1.0.0.gem"), http.StatusOK, "")
+ 	if n, _ := u.counts(gemVersionsPath); n != 1 {
+ 		t.Fatalf("versions API fetched %d times, want 1", n)
+@@ -107,7 +107,7 @@ func setDownloadMetadata(t *testing.T, u *cooldownCountingUpstream, c downloadCo
+ func TestHexDownloadSharesPublishTimeMetadata(t *testing.T) {
+ 	u, proxy, h, _ := hexCacheSetup(t, 0)
+ 	wantStatus(t, serveGet(t, h, hexPackagePath), http.StatusOK, "")
+-	seedPackage(t, proxy.DB, proxy.Storage.(*mockStorage), "hex", "testpkg", "1.0.0", "testpkg-1.0.0.tar", "hex bytes")
++	seedPackage(t, dbOf(proxy), proxy.Storage.(*mockStorage), "hex", "testpkg", "1.0.0", "testpkg-1.0.0.tar", "hex bytes")
+ 	wantStatus(t, serveGet(t, h, "/tarballs/testpkg-1.0.0.tar"), http.StatusOK, "")
+ 	if n, _ := u.counts(hexAPIPath); n != 1 {
+ 		t.Fatalf("Hex API fetched %d times, want 1", n)
+diff --git a/internal/handler/download_cooldown_test.go b/internal/handler/download_cooldown_test.go
+index a134b5d..6e492b0 100644
+--- a/internal/handler/download_cooldown_test.go
++++ b/internal/handler/download_cooldown_test.go
+@@ -238,7 +238,7 @@ func helmCooldownMetadata(w http.ResponseWriter, r *http.Request, times map[stri
+ // cooldown-free download would have.
+ func (c downloadCooldownCase) seedCachedArtifact(t *testing.T, proxy *Proxy, version string) {
+ 	t.Helper()
+-	db, store := proxy.DB, proxy.Storage.(*mockStorage)
++	db, store := dbOf(proxy), proxy.Storage.(*mockStorage)
+ 	content := "artifact " + version
+ 	if c.ecosystem == "helm" {
+ 		content = chartContent(version)
+diff --git a/internal/handler/fetch_path_test.go b/internal/handler/fetch_path_test.go
+index e16363a..11b8f63 100644
+--- a/internal/handler/fetch_path_test.go
++++ b/internal/handler/fetch_path_test.go
+@@ -169,7 +169,7 @@ func TestDigestMismatchLeavesAnotherFetchsObject(t *testing.T) {
+ 	})
+ 	wg.Wait()
+ 
+-	if _, ok := store.files[recordedStoragePath(t, proxy.DB, staleVersionPURL, staleFilename)]; !ok {
++	if _, ok := store.files[recordedStoragePath(t, dbOf(proxy), staleVersionPURL, staleFilename)]; !ok {
+ 		t.Error("the recorded object was deleted")
+ 	}
+ }
+diff --git a/internal/handler/git_lfs_test.go b/internal/handler/git_lfs_test.go
+index 37bc6aa..2cf2a42 100644
+--- a/internal/handler/git_lfs_test.go
++++ b/internal/handler/git_lfs_test.go
+@@ -250,7 +250,7 @@ func TestGitLFSKeepsSignedURLsOutOfLogsAndDatabase(t *testing.T) {
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+-	record, err := h.proxy.DB.GetArtifact(versionPURL, u.oid)
++	record, err := dbOf(h.proxy).GetArtifact(versionPURL, u.oid)
+ 	if err != nil || record == nil {
+ 		t.Fatalf("artifact record: %v, %v", record, err)
+ 	}
+diff --git a/internal/handler/git_offline_test.go b/internal/handler/git_offline_test.go
+index da35086..a3ae86e 100644
+--- a/internal/handler/git_offline_test.go
++++ b/internal/handler/git_offline_test.go
+@@ -156,7 +156,7 @@ func TestGitLFSOfflineReportsAFailedCacheRead(t *testing.T) {
+ 	u := newLFSUpstream(t)
+ 	h := newLFSHandler(t, u)
+ 	setOffline(h)
+-	_ = h.proxy.DB.Close()
++	_ = dbOf(h.proxy).Close()
+ 	w := lfsRequest(h, http.MethodPost, "/up/acme/widget.git/info/lfs/objects/batch",
+ 		lfsBatchBody("download", lfsObject{OID: u.oid, Size: int64(len(lfsTestContent))}))
+ 	var resp lfsBatchResponse
+diff --git a/internal/handler/go_case_test.go b/internal/handler/go_case_test.go
+index 91bac44..7324e50 100644
+--- a/internal/handler/go_case_test.go
++++ b/internal/handler/go_case_test.go
+@@ -130,14 +130,14 @@ func TestGoLegacyCacheKeepsCaseDistinctModules(t *testing.T) {
+ 			}
+ 		}
+ 	}
+-	current, err := proxy.DB.GetArtifact("pkg:golang/github.com/Sirupsen/logrus@v1.0.6", old.Filename)
++	current, err := dbOf(proxy).GetArtifact("pkg:golang/github.com/Sirupsen/logrus@v1.0.6", old.Filename)
+ 	if err != nil || current == nil {
+ 		t.Fatalf("moved artifact = %+v, %v", current, err)
+ 	}
+ 	if current.ID != old.ID || current.StoragePath != old.StoragePath || current.FetchedAt != old.FetchedAt || current.HitCount != old.HitCount+2 {
+ 		t.Errorf("artifact history changed: before=%+v, after=%+v", old, current)
+ 	}
+-	legacy, err := proxy.DB.GetArtifact(old.VersionPURL, old.Filename)
++	legacy, err := dbOf(proxy).GetArtifact(old.VersionPURL, old.Filename)
+ 	if err != nil || legacy != nil {
+ 		t.Fatalf("legacy artifact = %+v, %v", legacy, err)
+ 	}
+@@ -177,7 +177,7 @@ func seedLegacyUpperGoZip(t *testing.T, proxy *Proxy, upstreamURL, content strin
+ 	if err := proxy.updateCacheDB("golang", "github.com/Sirupsen/logrus", packagePURL, upstreamURL, storagePath, artifact, ""); err != nil {
+ 		t.Fatal(err)
+ 	}
+-	old, err := proxy.DB.GetArtifact(versionPURL, filename)
++	old, err := dbOf(proxy).GetArtifact(versionPURL, filename)
+ 	if err != nil || old == nil {
+ 		t.Fatalf("seeded artifact = %+v, %v", old, err)
+ 	}
+diff --git a/internal/handler/handler.go b/internal/handler/handler.go
+index d8fcb82..75c8fd9 100644
+--- a/internal/handler/handler.go
++++ b/internal/handler/handler.go
+@@ -214,7 +214,7 @@ func readLimited(r io.Reader, data []byte, limit int64) ([]byte, error) {
+ 
+ // Proxy provides shared functionality for protocol handlers.
+ type Proxy struct {
+-	DB       *database.DB
++	DB       Store
+ 	Storage  storage.Storage
+ 	Fetcher  fetch.FetcherInterface
+ 	Resolver *fetch.Resolver
+@@ -393,13 +393,13 @@ type CooldownPolicy interface {
+ 	Enabled() bool
+ }
+ 
+-// NewProxy creates a new Proxy with the given dependencies.
++// NewProxy creates a new Proxy with the given dependencies. db may be nil,
++// for a proxy that keeps no records.
+ func NewProxy(db *database.DB, store storage.Storage, fetcher fetch.FetcherInterface, resolver *fetch.Resolver, logger *slog.Logger) *Proxy {
+ 	if logger == nil {
+ 		logger = slog.Default()
+ 	}
+-	return &Proxy{
+-		DB:       db,
++	p := &Proxy{
+ 		Storage:  store,
+ 		Fetcher:  fetcher,
+ 		Resolver: resolver,
+@@ -410,6 +410,13 @@ func NewProxy(db *database.DB, store storage.Storage, fetcher fetch.FetcherInter
+ 		now:     time.Now,
+ 		started: time.Now(),
+ 	}
++	// A nil *database.DB held in the interface would not compare equal to
++	// nil, and the checks that skip recording without a database would
++	// miss it.
++	if db != nil {
++		p.DB = db
++	}
++	return p
+ }
+ 
+ // CacheResult contains information about a cached or fetched artifact.
+@@ -1657,7 +1664,8 @@ var errStale304 = fmt.Errorf("upstream returned 304 but cached file is missing")
+ // ForSourceResolution isolates candidate credentials from in-flight requests
+ // and keeps the resolver deadline on cache misses.
+ func (p *Proxy) ForSourceResolution(client *http.Client) *Proxy {
+-	resolver := NewProxy(p.DB, p.Storage, nil, nil, p.Logger)
++	resolver := NewProxy(nil, p.Storage, nil, nil, p.Logger)
++	resolver.DB = p.DB
+ 	resolver.HTTPClient = client
+ 	resolver.CacheMetadata = p.CacheMetadata
+ 	resolver.MetadataTTL = p.MetadataTTL
+diff --git a/internal/handler/handler_test.go b/internal/handler/handler_test.go
+index c2c4de3..969f560 100644
+--- a/internal/handler/handler_test.go
++++ b/internal/handler/handler_test.go
+@@ -1595,7 +1595,7 @@ func TestProxyCachedRecordsUpstreamURLOnNotModified(t *testing.T) {
+ 	proxy.HTTPClient = upstream.Client()
+ 
+ 	proxy.ProxyCached(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/test", nil), upstream.URL+"/test", "test-eco", "url-304-key")
+-	if _, err := proxy.DB.Exec("UPDATE metadata_cache SET upstream_url = NULL"); err != nil {
++	if _, err := dbOf(proxy).Exec("UPDATE metadata_cache SET upstream_url = NULL"); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 
+diff --git a/internal/handler/helm_test.go b/internal/handler/helm_test.go
+index 6aaf75f..70c5c95 100644
+--- a/internal/handler/helm_test.go
++++ b/internal/handler/helm_test.go
+@@ -165,7 +165,7 @@ func TestHelmHandler_RejectsChartDigestMismatch(t *testing.T) {
+ 	if requests != 2 {
+ 		t.Errorf("chart requests = %d, want 2 after invalid cache entry is cleared", requests)
+ 	}
+-	queued, err := proxy.DB.GetDuePendingDeletes(time.Now().Add(time.Hour), 10)
++	queued, err := dbOf(proxy).GetDuePendingDeletes(time.Now().Add(time.Hour), 10)
+ 	if err != nil {
+ 		t.Fatalf("listing queued deletes: %v", err)
+ 	}
+diff --git a/internal/handler/hex_signing_test.go b/internal/handler/hex_signing_test.go
+index 02cd99b..6be21c9 100644
+--- a/internal/handler/hex_signing_test.go
++++ b/internal/handler/hex_signing_test.go
+@@ -692,7 +692,7 @@ func TestHexSignedRegistryDatesFilesUnderOneName(t *testing.T) {
+ 		t.Errorf("Last-Modified %q, then %q for the same file; want it unchanged", a, b)
+ 	}
+ 	var rows int
+-	if err := proxy.DB.QueryRow("SELECT COUNT(*) FROM metadata_dates WHERE ecosystem = 'hex'").Scan(&rows); err != nil {
++	if err := dbOf(proxy).QueryRow("SELECT COUNT(*) FROM metadata_dates WHERE ecosystem = 'hex'").Scan(&rows); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	if rows != 1 {
+diff --git a/internal/handler/hosted_test.go b/internal/handler/hosted_test.go
+index 6660415..971a482 100644
+--- a/internal/handler/hosted_test.go
++++ b/internal/handler/hosted_test.go
+@@ -377,7 +377,7 @@ func TestPushLocalArtifactChecksManifest(t *testing.T) {
+ // removeStored deletes the stored object of an artifact behind the cache's back.
+ func removeStored(t *testing.T, proxy *Proxy, versionPURL, filename string) {
+ 	t.Helper()
+-	record, err := proxy.DB.GetArtifact(versionPURL, filename)
++	record, err := dbOf(proxy).GetArtifact(versionPURL, filename)
+ 	if err != nil || record == nil {
+ 		t.Fatalf("GetArtifact: %+v, %v", record, err)
+ 	}
+@@ -397,7 +397,7 @@ func TestPushedArtifactIsNeverReplacedFromUpstream(t *testing.T) {
+ 			damage: func(t *testing.T, proxy *Proxy) { removeStored(t, proxy, versionPURL, filename) }},
+ 		{name: "record cleared after an integrity failure", wantErr: ErrHostedArtifactMissing,
+ 			damage: func(t *testing.T, proxy *Proxy) {
+-				record, err := proxy.DB.GetArtifact(versionPURL, filename)
++				record, err := dbOf(proxy).GetArtifact(versionPURL, filename)
+ 				if err != nil || record == nil {
+ 					t.Fatalf("GetArtifact: %+v, %v", record, err)
+ 				}
+@@ -409,7 +409,7 @@ func TestPushedArtifactIsNeverReplacedFromUpstream(t *testing.T) {
+ 		// read it again rather than go by what the lookup found.
+ 		{name: "record discarded by the lookup", wantErr: ErrHostedArtifactMissing,
+ 			damage: func(t *testing.T, proxy *Proxy) {
+-				if _, err := proxy.DB.Exec(proxy.DB.Rebind(`UPDATE artifacts SET content_hash = 'not hex'
++				if _, err := dbOf(proxy).Exec(dbOf(proxy).Rebind(`UPDATE artifacts SET content_hash = 'not hex'
+ 					WHERE version_purl = ? AND filename = ?`), versionPURL, filename); err != nil {
+ 					t.Fatalf("damaging the content hash: %v", err)
+ 				}
+diff --git a/internal/handler/maven_cooldown_test.go b/internal/handler/maven_cooldown_test.go
+index 253a385..44e3f0e 100644
+--- a/internal/handler/maven_cooldown_test.go
++++ b/internal/handler/maven_cooldown_test.go
+@@ -197,7 +197,7 @@ func TestMavenCooldownFiltersMetadata(t *testing.T) {
+ 	}
+ 
+ 	// Times are stored, so the next request makes no .pom requests.
+-	ver, err := proxy.DB.GetVersionByPURL(canonicalVersionPURL("maven", "com.example:lib", "2.1"))
++	ver, err := dbOf(proxy).GetVersionByPURL(canonicalVersionPURL("maven", "com.example:lib", "2.1"))
+ 	if err != nil || ver == nil || !ver.PublishedAt.Valid {
+ 		t.Fatalf("time of 2.1 not stored: %v %v", ver, err)
+ 	}
+@@ -335,7 +335,7 @@ func TestMavenCooldownPOMDownloadCarriesItsTime(t *testing.T) {
+ 	if got := u.pomRequests(); got["2.1"] != 1 || got["1.0"] != 1 {
+ 		t.Errorf("pom requests = %v, want one GET each", got)
+ 	}
+-	ver, _ := proxy.DB.GetVersionByPURL(canonicalVersionPURL("maven", "com.example:lib", "2.1"))
++	ver, _ := dbOf(proxy).GetVersionByPURL(canonicalVersionPURL("maven", "com.example:lib", "2.1"))
+ 	if ver == nil || !ver.PublishedAt.Valid || !ver.PublishedAt.Time.Equal(u.times["2.1"].Truncate(time.Second)) {
+ 		t.Errorf("stored time of 2.1 = %v, want %v", ver, u.times["2.1"])
+ 	}
+@@ -443,7 +443,7 @@ func TestMavenCooldownIgnoresNon2xxPOMResponses(t *testing.T) {
+ 	if got := strings.Join(versions, " "); got != "1.0 1.1 2.1 3.0-SNAPSHOT" {
+ 		t.Errorf("versions = %s, want 1.0 1.1 2.1 3.0-SNAPSHOT", got)
+ 	}
+-	if ver, _ := proxy.DB.GetVersionByPURL(canonicalVersionPURL("maven", "com.example:lib", "2.1")); ver != nil && ver.PublishedAt.Valid {
++	if ver, _ := dbOf(proxy).GetVersionByPURL(canonicalVersionPURL("maven", "com.example:lib", "2.1")); ver != nil && ver.PublishedAt.Valid {
+ 		t.Errorf("time of a 404 stored: %v", ver.PublishedAt.Time)
+ 	}
+ 
+@@ -454,7 +454,7 @@ func TestMavenCooldownIgnoresNon2xxPOMResponses(t *testing.T) {
+ 			t.Errorf("%s: status = %d, want 502", p, w.Code)
+ 		}
+ 	}
+-	if ver, _ := proxy.DB.GetVersionByPURL(canonicalVersionPURL("maven", "com.example:lib", "2.1")); ver != nil && ver.PublishedAt.Valid {
++	if ver, _ := dbOf(proxy).GetVersionByPURL(canonicalVersionPURL("maven", "com.example:lib", "2.1")); ver != nil && ver.PublishedAt.Valid {
+ 		t.Errorf("time of a 429 stored: %v", ver.PublishedAt.Time)
+ 	}
+ }
+diff --git a/internal/handler/metadata_dates_upgrade_test.go b/internal/handler/metadata_dates_upgrade_test.go
+index 4d1ca74..5a4e987 100644
+--- a/internal/handler/metadata_dates_upgrade_test.go
++++ b/internal/handler/metadata_dates_upgrade_test.go
+@@ -164,14 +164,14 @@ func TestRewrittenMetadataAfterMetadataDatesMigration(t *testing.T) {
+ // 2.0.0 and migrates. The cached row and stored bytes must survive.
+ func upgradeWithCachedMetadata(t *testing.T, proxy *Proxy, u *validatorUpstream, c validatorCase) {
+ 	t.Helper()
+-	rollBackMetadataDates(t, proxy.DB)
++	rollBackMetadataDates(t, dbOf(proxy))
+ 	if _, _, err := proxy.FetchOrCacheMetadata(context.Background(), c.ecosystem, c.name, u.URL+c.path); err != nil {
+ 		t.Fatalf("seeding metadata before the upgrade: %v", err)
+ 	}
+ 	seeded := readCachedMetadata(t, proxy, c.ecosystem, c.name)
+ 	u.set(npmV("2.0.0"), composerV("2.0.0"))
+ 
+-	if err := proxy.DB.MigrateSchema(); err != nil {
++	if err := dbOf(proxy).MigrateSchema(); err != nil {
+ 		t.Fatalf("MigrateSchema() error = %v", err)
+ 	}
+ 	if upgraded := readCachedMetadata(t, proxy, c.ecosystem, c.name); upgraded != seeded {
+diff --git a/internal/handler/metadata_relay_test.go b/internal/handler/metadata_relay_test.go
+index 0b5c6aa..155da05 100644
+--- a/internal/handler/metadata_relay_test.go
++++ b/internal/handler/metadata_relay_test.go
+@@ -182,7 +182,7 @@ func TestRelayedMetadataRecordsUpstreamURL(t *testing.T) {
+ 	if got := upstreamURL(); got != rm.upstreamURL {
+ 		t.Fatalf("upstream_url = %q, want %q", got, rm.upstreamURL)
+ 	}
+-	if _, err := rm.proxy.DB.Exec(`UPDATE metadata_cache SET upstream_url = NULL`); err != nil {
++	if _, err := dbOf(rm.proxy).Exec(`UPDATE metadata_cache SET upstream_url = NULL`); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	rm.expire(t)
+diff --git a/internal/handler/metadata_validators_test.go b/internal/handler/metadata_validators_test.go
+index 8d469fe..4deed8c 100644
+--- a/internal/handler/metadata_validators_test.go
++++ b/internal/handler/metadata_validators_test.go
+@@ -107,7 +107,7 @@ func restartProxy(proxy *Proxy, clock *testClock) {
+ // and storage, as another replica behind the same load balancer would, with
+ // its own rewrite cache and its own clock.
+ func validatorReplica(proxy *Proxy, clock *testClock) *Proxy {
+-	replica := NewProxy(proxy.DB, proxy.Storage, proxy.Fetcher, proxy.Resolver, proxy.Logger)
++	replica := NewProxy(dbOf(proxy), proxy.Storage, proxy.Fetcher, proxy.Resolver, proxy.Logger)
+ 	replica.HTTPClient = proxy.HTTPClient
+ 	replica.CacheMetadata = proxy.CacheMetadata
+ 	replica.MetadataTTL = proxy.MetadataTTL
+diff --git a/internal/handler/npm_integrity_test.go b/internal/handler/npm_integrity_test.go
+index 73f83fb..0a1bca1 100644
+--- a/internal/handler/npm_integrity_test.go
++++ b/internal/handler/npm_integrity_test.go
+@@ -77,7 +77,7 @@ func TestNPMDownloadRecordsDeclaredIntegrity(t *testing.T) {
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+-	record, err := cachedArtifact(proxy.DB, pkgPURL, versionPURL, "leftpad-1.0.0.tgz")
++	record, err := cachedArtifact(dbOf(proxy), pkgPURL, versionPURL, "leftpad-1.0.0.tgz")
+ 	if err != nil || record == nil {
+ 		t.Fatalf("cache record = %v, %v", record, err)
+ 	}
+diff --git a/internal/handler/npm_refresh_test.go b/internal/handler/npm_refresh_test.go
+index 193bc5e..8313ca7 100644
+--- a/internal/handler/npm_refresh_test.go
++++ b/internal/handler/npm_refresh_test.go
+@@ -72,7 +72,7 @@ func TestNPMUnknownVersionRefreshesPackument(t *testing.T) {
+ 		t.Fatalf("did not use refreshed tarball URL: %s", fetcher.fetchedURL)
+ 	}
+ 	pkg, ver, _ := packagePURLStrings("npm", "leftpad", "2.0.0")
+-	record, err := cachedArtifact(p.DB, pkg, ver, "leftpad-2.0.0.tgz")
++	record, err := cachedArtifact(dbOf(p), pkg, ver, "leftpad-2.0.0.tgz")
+ 	if err != nil || record == nil || record.Integrity.String != sha512SRI(npmIntegrityTarball) {
+ 		t.Fatalf("wrong recorded integrity: %v %v", record, err)
+ 	}
+diff --git a/internal/handler/pypi_digest_test.go b/internal/handler/pypi_digest_test.go
+index 94c0f35..5a105bd 100644
+--- a/internal/handler/pypi_digest_test.go
++++ b/internal/handler/pypi_digest_test.go
+@@ -106,7 +106,7 @@ func pypiDigestCached(t *testing.T, content, document string) (h http.Handler, j
+ 	handler, setJSON, jsonRequests, fetcher := pypiDigestHandler(t)
+ 	proxy := handler.proxy
+ 	proxy.CacheMetadata, proxy.MetadataTTL = true, time.Hour
+-	seedPackage(t, proxy.DB, proxy.Storage.(*mockStorage), "pypi", "demo", "1.0.0", "demo-1.0.0.tar.gz", content)
++	seedPackage(t, dbOf(proxy), proxy.Storage.(*mockStorage), "pypi", "demo", "1.0.0", "demo-1.0.0.tar.gz", content)
+ 	setJSON(document)
+ 	if _, _, err := proxy.FetchOrCacheMetadata(t.Context(), "pypi", "demo/json", handler.jsonURL("demo")); err != nil {
+ 		t.Fatal(err)
+diff --git a/internal/handler/pypi_request_cache_test.go b/internal/handler/pypi_request_cache_test.go
+index e67d9d7..9433889 100644
+--- a/internal/handler/pypi_request_cache_test.go
++++ b/internal/handler/pypi_request_cache_test.go
+@@ -182,14 +182,14 @@ func testSimpleRootRevalidation(t *testing.T, accept string) {
+ 			t.Fatalf("response = %d %q %v, want original listing (stale=%v)", w.Code, w.Body.String(), w.Header(), stale)
+ 		}
+ 	}
+-	expireMetadata(t, p.DB, "pypi", key)
++	expireMetadata(t, dbOf(p), "pypi", key)
+ 	state = http.StatusNotModified
+ 	check(simpleRootRequest(routes, accept), false)
+ 	check(simpleRootRequest(routes, accept), false)
+ 	if calls != 2 {
+ 		t.Fatalf("GETs after revalidation and fresh hit = %d, want 2", calls)
+ 	}
+-	expireMetadata(t, p.DB, "pypi", key)
++	expireMetadata(t, dbOf(p), "pypi", key)
+ 	state = http.StatusServiceUnavailable
+ 	check(simpleRootRequest(routes, accept), true)
+ 	state = 0
+@@ -304,7 +304,7 @@ func TestSimpleRootRetries304WithCorruptCache(t *testing.T) {
+ 	routes := h.Routes()
+ 	first := simpleRootRequest(routes, pypiSimpleJSON)
+ 	key := hashedCacheKey("simple-root", h.upstreamURL+"/simple/", pypiSimpleJSON)
+-	expireMetadata(t, p.DB, "pypi", key)
++	expireMetadata(t, dbOf(p), "pypi", key)
+ 	entry, err := p.DB.GetMetadataCache("pypi", key)
+ 	if err != nil || entry == nil {
+ 		t.Fatalf("root cache entry = %v, %v", entry, err)
+@@ -351,14 +351,14 @@ func TestSimpleRootUpdatesHeadersOnRevalidation(t *testing.T) {
+ 	routes := h.Routes()
+ 	simpleRootRequest(routes, accept)
+ 	key := hashedCacheKey("simple-root", h.upstreamURL+"/simple/", accept)
+-	expireMetadata(t, p.DB, "pypi", key)
++	expireMetadata(t, dbOf(p), "pypi", key)
+ 	for range 2 {
+ 		w := simpleRootRequest(routes, accept)
+ 		if w.Code != http.StatusOK || w.Header().Get("X-PyPI-Last-Serial") != "45" || calls != 3 {
+ 			t.Fatalf("response = %d %v, GETs = %d", w.Code, w.Header(), calls)
+ 		}
+ 	}
+-	expireMetadata(t, p.DB, "pypi", key)
++	expireMetadata(t, dbOf(p), "pypi", key)
+ 	if w := simpleRootRequest(routes, accept); w.Code != http.StatusBadGateway {
+ 		t.Errorf("offline with must-revalidate = %d", w.Code)
+ 	}
+diff --git a/internal/handler/stale_cache_test.go b/internal/handler/stale_cache_test.go
+index 7b6ad6d..37707ce 100644
+--- a/internal/handler/stale_cache_test.go
++++ b/internal/handler/stale_cache_test.go
+@@ -35,7 +35,7 @@ func seedCachedArtifact(t *testing.T, proxy *Proxy, store *mockStorage, content
+ // cachedDigest reports the digest the cache record holds, or "" without one.
+ func cachedDigest(t *testing.T, proxy *Proxy) string {
+ 	t.Helper()
+-	record, err := cachedArtifact(proxy.DB, stalePkgPURL, staleVersionPURL, staleFilename)
++	record, err := cachedArtifact(dbOf(proxy), stalePkgPURL, staleVersionPURL, staleFilename)
+ 	if err != nil {
+ 		t.Fatalf("reading cache record: %v", err)
+ 	}
+@@ -96,7 +96,7 @@ func TestStaleCacheIsDiscardedBeforeTheFetch(t *testing.T) {
+ 	if !bytesPresent(store) {
+ 		t.Error("stale bytes were deleted while a reader may still open them")
+ 	}
+-	assertQueuedForDeletion(t, proxy.DB, staleStoragePath)
++	assertQueuedForDeletion(t, dbOf(proxy), staleStoragePath)
+ }
+ 
+ func TestStaleCacheIsReplacedByTheFetch(t *testing.T) {
+diff --git a/internal/handler/store.go b/internal/handler/store.go
+new file mode 100644
+index 0000000..3fe5015
+--- /dev/null
++++ b/internal/handler/store.go
+@@ -0,0 +1,64 @@
++package handler
++
++import (
++	"time"
++
++	"github.com/git-pkgs/proxy/internal/database"
++)
++
++// Store is what the handlers keep in the database: cached artifacts and
++// metadata, version publish times, container image records, and the leases
++// replicas share a fetch by. Each method is one operation, and coordination
++// between replicas stays behind it. *database.DB implements it; another
++// implementation, such as one reached over the network, only has to
++// implement these.
++type Store interface {
++	// Artifacts.
++	FindArtifact(packagePURL, versionPURL, filename string) (*database.FoundArtifact, error)
++	FindStoredContent(hash string) (*database.StoredContent, error)
++	CachedArtifactNames(ecosystem, filename string) ([]string, error)
++	RecordCachedArtifact(pkg *database.Package, v *database.Version, a *database.Artifact) error
++	RekeyCachedArtifact(old *database.Artifact, pkg *database.Package, version *database.Version) (bool, error)
++	DiscardArtifact(versionPURL, filename, storagePath string) error
++	QueuePendingDelete(path string) error
++	RecordArtifactHit(versionPURL, filename string) error
++	MarkArtifactMirrored(versionPURL, filename string) error
++	KeepMirroredArtifact(versionPURL, filename string) error
++
++	// Pushed artifacts.
++	GetArtifactsByVersionPURL(versionPURL string) ([]database.Artifact, error)
++	GetLocalArtifacts(packagePURL string) ([]database.LocalArtifact, error)
++	RecordLocalArtifact(pkg *database.Package, v *database.Version, oneFilePerVersion bool, a *database.Artifact) error
++	DeleteLocalArtifacts(versionPURL, filename string) (int, error)
++
++	// Cached metadata.
++	GetMetadataCache(ecosystem, name string) (*database.MetadataCacheEntry, error)
++	UpsertMetadataCache(entry *database.MetadataCacheEntry) error
++	ConfirmMetadataCache(ecosystem, name, digest, upstreamURL string, fetchedAt time.Time) (*database.MetadataCacheEntry, error)
++	ExpireMetadataCache(ecosystem string, names []string, cutoff time.Time) ([]string, error)
++	MoveMetadataCache(ecosystem, name, from, to, digest string) (bool, error)
++	ForgetMetadataDocument(ecosystem, name, from, to string) error
++	DiscardMetadataCache(ecosystem, name, storagePath, digest string) error
++	RecordMetadataHit(ecosystem, name string) error
++	AddMetadataSnapshot(snap *database.MetadataSnapshot) (bool, error)
++	MetadataSnapshotAt(ecosystem, name string, at time.Time) (*database.MetadataSnapshot, error)
++	ClaimMetadataDate(ecosystem, proxyURL, name, etag string, now, notBefore time.Time) (time.Time, error)
++
++	// Version publish times.
++	VersionPublishedAt(versionPURL string) (time.Time, bool, error)
++	SetVersionPublishedAt(versionPURL, packagePURL string, publishedAt time.Time) error
++	AdvanceVersionPublishedAt(versionPURL, packagePURL string, publishedAt time.Time) (time.Time, error)
++	RecordWithheldVersion(pkg *database.Package, versionPURL string, publishedAt time.Time) error
++	RecordWithheldVersionNewest(pkg *database.Package, versionPURL string, publishedAt time.Time) error
++
++	// Container image records.
++	NoteImageTag(packagePURL, tag, digest string, seenAt time.Time) error
++	NoteImageManifest(m database.ImageManifest) error
++
++	// Fetch leases between replicas.
++	FetchLeasesSupported() bool
++	TryFetchLease(kind, key string, ttl time.Duration) (*database.FetchLease, error)
++	FetchLeaseHolder(kind, key string) (holder string, failed, ok bool, err error)
++}
++
++var _ Store = (*database.DB)(nil)
+diff --git a/internal/handler/stream_artifacts_test.go b/internal/handler/stream_artifacts_test.go
+index 9f46b2f..18a844f 100644
+--- a/internal/handler/stream_artifacts_test.go
++++ b/internal/handler/stream_artifacts_test.go
+@@ -65,7 +65,7 @@ func TestStreamArtifactsFromURLStreamsWithoutStoring(t *testing.T) {
+ 	if len(store.files) != 0 {
+ 		t.Errorf("streaming stored %d files, want none", len(store.files))
+ 	}
+-	cached, err := cachedArtifact(proxy.DB, "pkg:pypi/newpkg", "pkg:pypi/newpkg@1.0.0", "newpkg-1.0.0.tar.gz")
++	cached, err := cachedArtifact(dbOf(proxy), "pkg:pypi/newpkg", "pkg:pypi/newpkg@1.0.0", "newpkg-1.0.0.tar.gz")
+ 	if err != nil {
+ 		t.Fatalf("FindArtifact: %v", err)
+ 	}
+diff --git a/internal/handler/swift_cooldown_test.go b/internal/handler/swift_cooldown_test.go
+index 64dba41..09a03cf 100644
+--- a/internal/handler/swift_cooldown_test.go
++++ b/internal/handler/swift_cooldown_test.go
+@@ -151,11 +151,11 @@ func TestSwiftCooldownFiltersReleaseList(t *testing.T) {
+ func assertSwiftWithheldRecorded(t *testing.T, proxy *Proxy, version string, published time.Time) {
+ 	t.Helper()
+ 	packagePURL, versionPURL := packageurl.MakeCacheStrings("swift", "apple/example", version)
+-	pkg, err := proxy.DB.GetPackageByEcosystemName("swift", "apple/example")
++	pkg, err := dbOf(proxy).GetPackageByEcosystemName("swift", "apple/example")
+ 	if err != nil || pkg == nil || pkg.PURL != packagePURL {
+ 		t.Fatalf("package = %+v, %v; want a row under %s", pkg, err, packagePURL)
+ 	}
+-	ver, err := proxy.DB.GetVersionByPURL(versionPURL)
++	ver, err := dbOf(proxy).GetVersionByPURL(versionPURL)
+ 	if err != nil || ver == nil {
+ 		t.Fatalf("version %s = %v, %v", versionPURL, ver, err)
+ 	}
+diff --git a/internal/handler/terraform_test.go b/internal/handler/terraform_test.go
+index 961daf9..eee1c1a 100644
+--- a/internal/handler/terraform_test.go
++++ b/internal/handler/terraform_test.go
+@@ -370,14 +370,14 @@ func TestTerraformProviderAddressCaseSharesCache(t *testing.T) {
+ 	}
+ 
+ 	// The archive is recorded under the provider's pkg:terraform PURL.
+-	pkg, err := proxy.DB.GetPackageByPURL("pkg:terraform/hashicorp/random")
++	pkg, err := dbOf(proxy).GetPackageByPURL("pkg:terraform/hashicorp/random")
+ 	if err != nil || pkg == nil {
+ 		t.Fatalf("package pkg:terraform/hashicorp/random = %v, %v, want a record", pkg, err)
+ 	}
+ 	if pkg.Ecosystem != terraformEcosystem || pkg.Name != "hashicorp/random" {
+ 		t.Errorf("package = %s %q, want terraform %q", pkg.Ecosystem, pkg.Name, "hashicorp/random")
+ 	}
+-	if v, err := proxy.DB.GetVersionByPURL("pkg:terraform/hashicorp/random@3.6.0"); err != nil || v == nil {
++	if v, err := dbOf(proxy).GetVersionByPURL("pkg:terraform/hashicorp/random@3.6.0"); err != nil || v == nil {
+ 		t.Errorf("version pkg:terraform/hashicorp/random@3.6.0 = %v, %v, want a record", v, err)
+ 	}
+ }
+-- 
+2.43.0
+
