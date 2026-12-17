@@ -1,0 +1,3 @@
+I opened #PR_NUMBER with the cache-based set from the last paragraph: every gem whose `/info/{name}` and versions API document are both in the metadata cache and filtered by cooldown gets its `/versions` line rewritten, so replicas sharing a database serve the same `/versions` and ETag, and a restart keeps them.
+
+For the measurement, each process logs `gem /versions rewrite changed` (with the number of gems) whenever the rewritten lines change. Running that on a mirror for a few days should show how often the ETag moves from newly filtered gems, before deciding between accepting it and rewriting fewer gems.
