@@ -166,7 +166,7 @@ func runServe(opts *serveOptions, build Build) error {
 
 	control := &configControl{
 		opts: opts, active: *cfg, srv: srv, logger: logger,
-		started: time.Now(), quit: make(chan net.Conn), stopped: make(chan struct{}),
+		quit: make(chan net.Conn), stopped: make(chan struct{}),
 	}
 	if listener != nil {
 		go control.serve(listener)

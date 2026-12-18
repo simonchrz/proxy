@@ -102,7 +102,6 @@ type configControl struct {
 	active  config.Config
 	srv     *server.Server
 	logger  *slog.Logger
-	started time.Time
 	quit    chan net.Conn
 	stopped chan struct{}
 }
@@ -176,7 +175,7 @@ func (c *configControl) run(action string, deadline time.Time) controlReply {
 	switch action {
 	case "status":
 		return controlReply{Message: fmt.Sprintf("Running (PID %d)\nListen: %s\nUptime: %s\nDenylist entries: %d\nCooldown exemptions: %d\n",
-			os.Getpid(), c.active.Listen, time.Since(c.started).Truncate(time.Second),
+			os.Getpid(), c.active.Listen, time.Since(c.srv.Started()).Truncate(time.Second),
 			len(c.active.Denylist.Packages), len(c.active.Cooldown.Exempt))}
 	case "reopen":
 		if err := c.srv.ReopenAccessLog(); err != nil {
