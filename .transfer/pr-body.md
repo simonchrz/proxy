@@ -15,7 +15,7 @@ Step 3 of #501: the interface I mentioned in the issue after #977, #978 and #979
 | `MetadataSnapshots` | `AddMetadataSnapshot`, `MetadataSnapshotAt` | APK snapshots are off |
 | `LegacyKeys` | `RekeyCachedArtifact` | records under lowercased Go module keys aren't looked for |
 
-`database.RecordStore` implements all of them on `*database.DB`, which keeps its row types for the server, the UI and maintenance. `NewProxy` still takes a `*database.DB` and wraps it, and leaves `DB` nil for a nil one, since a nil pointer held in the interface would not compare equal to nil.
+`database.RecordStore` implements all of them on `*database.DB`, which keeps its row types for the server, the UI and maintenance. `NewProxy` takes a `records.Store`; a `*database.DB` is passed as `db.Records()`, which is nil for a nil database, since a nil pointer held in the interface would not compare equal to nil. `internal/handler` no longer imports `internal/database` at all (`VersionFromPURL` moved to `internal/packageurl`), and the wasm CI job checks that, as it does for Prometheus.
 
 Smaller changes along the way:
 - `GetArtifactsByVersionPURL` is gone from the handlers: `CheckPush` finds a version's pushes in the package's list.

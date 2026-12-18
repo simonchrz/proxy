@@ -1,0 +1,1 @@
+One more commit: `internal/handler` no longer imports `internal/database` at all. `NewProxy` takes a `records.Store` (a `*database.DB` goes in as `db.Records()`), `VersionFromPURL` moved to `internal/packageurl`, and the wasm job now fails if the handlers pick up the database package again.

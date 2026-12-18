@@ -1,4 +1,4 @@
-Good test for the interface, thanks. I reworked it in two commits on top (and rebased on main):
+Good test for the interface, thanks. I reworked it in two commits on top (after merging main):
 
 - **Leases:** `TryFetchLease` returns a `records.Lease` (`Renew`, `Fail`, `Release`). The three lease methods are now the optional `FetchLeases` interface, so a KV store simply leaves them out instead of returning false from `FetchLeasesSupported`.
 - **Hits:** `RecordArtifactHit` and `RecordMetadataHit` are the optional `HitRecorder`. Without it, hits go uncounted. Batching across requests wouldn't help on Compute anyway, since each request runs in its own instance. The SQL store keeps batching as before.
