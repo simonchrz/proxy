@@ -1,0 +1,7 @@
+Mirror PyPI packages from a named repository
+
+proxy mirror --repository corp and a mirror API job with "repository":
+"corp" list versions and files from the repository's pypi upstream and
+cache the files under its scope, so /repo/corp/pypi/ serves them without
+fetching. Other ecosystems' packages in such a run fail, and a repository
+without pypi is refused up front.

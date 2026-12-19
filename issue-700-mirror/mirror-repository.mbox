@@ -1,0 +1,894 @@
+From ad7fa094f6a20413722328e5d1597fadfb9f10ba Mon Sep 17 00:00:00 2001
+From: Simon Chrzanowski <simonch@gmx.de>
+Date: Sat, 19 Dec 2026 17:45:14 +0000
+Subject: [PATCH] Mirror PyPI packages from a named repository
+
+proxy mirror --repository corp and a mirror API job with "repository":
+"corp" list versions and files from the repository's pypi upstream and
+cache the files under its scope, so /repo/corp/pypi/ serves them without
+fetching. Other ecosystems' packages in such a run fail, and a repository
+without pypi is refused up front.
+---
+ README.md                                   |   8 +
+ docs/configuration.md                       |  20 ++-
+ internal/cli/commands.go                    |  33 ++--
+ internal/cli/mirror_test.go                 |  28 ++-
+ internal/handler/pypi.go                    |   8 +
+ internal/mirror/job.go                      |  12 +-
+ internal/mirror/mirror.go                   |  94 ++++++++--
+ internal/mirror/repository_test.go          | 104 +++++++++++
+ internal/mirror/source.go                   |  28 ++-
+ internal/server/mirror_versions.go          |  29 ++-
+ internal/server/repositories_mirror_test.go | 187 ++++++++++++++++++++
+ 11 files changed, 519 insertions(+), 32 deletions(-)
+ create mode 100644 internal/mirror/repository_test.go
+ create mode 100644 internal/server/repositories_mirror_test.go
+
+diff --git a/README.md b/README.md
+index a1d9b6f..3738d3b 100644
+--- a/README.md
++++ b/README.md
+@@ -1317,6 +1317,9 @@ proxy mirror --platform linux/amd64 pkg:docker/library/alpine@3.20
+ 
+ # Mirror a commit of an upstream.git repository into the git cache
+ proxy mirror pkg:git/github.com/git-pkgs/purl@0123456789abcdef0123456789abcdef01234567
++
++# Mirror PyPI packages from the named repository corp
++proxy mirror --repository corp pkg:pypi/demo@1.0.0
+ ```
+ 
+ The mirror command accepts the same storage and database flags as `serve`. Already-cached artifacts are skipped. If any package version fails to mirror, the command lists the errors and exits with status 1, so a CI step that warms the cache fails on a partial mirror.
+@@ -1336,6 +1339,11 @@ curl -X POST http://localhost:8080/api/mirror \
+   -H "Content-Type: application/json" \
+   -d '{"sbom":{"bomFormat":"CycloneDX","components":[{"purl":"pkg:npm/lodash@4.17.21"}]}}'
+ 
++# Start a mirror job for the named repository corp
++curl -X POST http://localhost:8080/api/mirror \
++  -H "Content-Type: application/json" \
++  -d '{"purls": ["pkg:pypi/demo"], "repository": "corp"}'
++
+ # Check job status
+ curl http://localhost:8080/api/mirror/mirror-1
+ 
+diff --git a/docs/configuration.md b/docs/configuration.md
+index 8569c1f..38a03a7 100644
+--- a/docs/configuration.md
++++ b/docs/configuration.md
+@@ -1536,8 +1536,15 @@ and versions it holds back are not listed on the package page.
+ [Cooldown profiles](#cooldown-profiles) apply to repositories too:
+ `/cooldown/3d/repo/corp/cargo/` serves the `corp` repository under the `3d`
+ policy. Credentials for a repository's upstreams go in `upstream.auth` like
+-any other (see [URL matching](#url-matching)). `proxy mirror` and the mirror
+-API don't know named repositories yet.
++any other (see [URL matching](#url-matching)).
++
++`proxy mirror --repository corp` and a mirror API job with
++`"repository": "corp"` mirror PyPI packages from the `corp` repository:
++versions and their files are listed from its `pypi` upstream's JSON API,
++and the files are cached as `/repo/corp/pypi/` serves them. Every package of such a run is mirrored from
++the repository, so other ecosystems' packages fail, and a repository without
++`pypi` is refused. Cargo packages and `mirror.refresh` don't take a
++repository yet.
+ 
+ The upstreams page lists a repository's upstreams under their ecosystem, as
+ `upstream.repositories.corp.cargo` at `/repo/corp/cargo/`. Its files are
+@@ -2541,6 +2548,14 @@ curl -X POST http://localhost:8080/api/mirror \
+   -d '{"purls":["pkg:npm/lodash"],"latest":true}'
+ ```
+ 
++`repository` mirrors PyPI packages from a [named repository](#named-repositories), like the command's `--repository` flag. A repository that isn't configured, or has no `pypi`, gets 400:
++
++```bash
++curl -X POST http://localhost:8080/api/mirror \
++  -H "Content-Type: application/json" \
++  -d '{"purls":["pkg:pypi/demo"],"repository":"corp"}'
++```
++
+ ## Cache Delete API
+ 
+ Deleting cached artifacts is disabled by default. Enable it to register `DELETE /api/cache` and show Delete buttons on the version page of the web UI:
+@@ -2609,6 +2624,7 @@ A Debian package is mirrored from the archive the namespace names: the one in `u
+ | `--dry-run` | `false` | Show what would be mirrored without downloading |
+ | `--platform` | | Comma-separated `os/arch[/variant]` list limiting which platforms of container images are mirrored |
+ | `--latest` | `false` | Mirror only the newest version of PURLs without a version |
++| `--repository` | | Mirror PyPI packages from this [named repository](#named-repositories) |
+ | `--config` | | Path to configuration file |
+ | `--storage-url` | | Storage URL |
+ | `--database-driver` | | Database driver |
+diff --git a/internal/cli/commands.go b/internal/cli/commands.go
+index d06fb0e..97a94c5 100644
+--- a/internal/cli/commands.go
++++ b/internal/cli/commands.go
+@@ -357,7 +357,7 @@ func runStats(opts *statsOptions) {
+ type mirrorOptions struct {
+ 	configPath, storageURL                    string
+ 	databaseDriver, databasePath, databaseURL string
+-	sbomPath, platforms                       string
++	sbomPath, platforms, repository           string
+ 	concurrency                               int
+ 	dryRun, latest                            bool
+ }
+@@ -371,7 +371,8 @@ func newMirrorCmd() *cobra.Command {
+   proxy mirror --sbom sbom.cdx.json
+   proxy mirror pkg:npm/lodash  # all versions
+   proxy mirror --latest pkg:npm/lodash  # newest version
+-  proxy mirror --platform linux/amd64 pkg:docker/library/alpine@3.20`,
++  proxy mirror --platform linux/amd64 pkg:docker/library/alpine@3.20
++  proxy mirror --repository corp pkg:pypi/demo@1.0.0`,
+ 		Run: func(cmd *cobra.Command, purls []string) { runMirror(cmd, opts, purls) },
+ 	}
+ 	fs := cmd.Flags()
+@@ -385,6 +386,7 @@ func newMirrorCmd() *cobra.Command {
+ 	fs.BoolVar(&opts.dryRun, "dry-run", false, "Show what would be mirrored without downloading")
+ 	fs.StringVar(&opts.platforms, "platform", "", "Comma-separated os/arch[/variant] list limiting which platforms of container images are mirrored")
+ 	fs.BoolVar(&opts.latest, "latest", false, "Mirror only the newest version of PURLs without a version")
++	fs.StringVar(&opts.repository, "repository", "", "Mirror PyPI packages from this upstream.repositories entry")
+ 	return cmd
+ }
+ 
+@@ -407,9 +409,9 @@ func runMirror(cmd *cobra.Command, opts *mirrorOptions, purls []string) {
+ 			fmt.Fprintf(os.Stderr, "error reading SBOM %s: %v\n", opts.sbomPath, err)
+ 			os.Exit(1)
+ 		}
+-		source = &mirror.SBOMSource{Data: data, Name: opts.sbomPath, Latest: opts.latest, Platforms: platformList}
++		source = &mirror.SBOMSource{Data: data, Name: opts.sbomPath, Latest: opts.latest, Platforms: platformList, Repository: opts.repository}
+ 	case len(purls) > 0:
+-		source = &mirror.PURLSource{PURLs: purls, Latest: opts.latest, Platforms: platformList}
++		source = &mirror.PURLSource{PURLs: purls, Latest: opts.latest, Platforms: platformList, Repository: opts.repository}
+ 	default:
+ 		fmt.Fprintf(os.Stderr, "error: provide PURLs or --sbom\n")
+ 		fmt.Fprint(os.Stderr, cmd.UsageString())
+@@ -496,7 +498,11 @@ func runMirror(cmd *cobra.Command, opts *mirrorOptions, purls []string) {
+ 	}
+ 
+ 	m := newCommandMirror(cfg, proxy, images, db, store, logger, opts.concurrency)
+-	useMirrorListing(source, m)
++	if err := useMirrorListing(source, m, opts.repository); err != nil {
++		_ = db.Close()
++		fmt.Fprintf(os.Stderr, "error: %v\n", err)
++		os.Exit(1) //nolint:gocritic // db closed above
++	}
+ 
+ 	ctx, cancel := context.WithCancel(context.Background())
+ 	go func() {
+@@ -561,16 +567,21 @@ func newCommandMirror(cfg *config.Config, proxy *handler.Proxy, images *handler.
+ 	return m
+ }
+ 
+-// useMirrorListing has source list versions with m's lister and leave
+-// out the ecosystems m turns off, which are known only once the config is
+-// loaded.
+-func useMirrorListing(source mirror.Source, m *mirror.Mirror) {
++// useMirrorListing has source list versions with m's lister for
++// repository and leave out the ecosystems m turns off, which are known only
++// once the config is loaded.
++func useMirrorListing(source mirror.Source, m *mirror.Mirror, repository string) error {
++	versions, err := m.Lister(repository)
++	if err != nil {
++		return err
++	}
+ 	switch s := source.(type) {
+ 	case *mirror.PURLSource:
+-		s.Versions, s.Disabled = m.Versions, m.Disabled
++		s.Versions, s.Disabled = versions, m.Disabled
+ 	case *mirror.SBOMSource:
+-		s.Versions, s.Disabled = m.Versions, m.Disabled
++		s.Versions, s.Disabled = versions, m.Disabled
+ 	}
++	return nil
+ }
+ 
+ // useCommandGit opens the git cache for the pkg:git items of proxy mirror,
+diff --git a/internal/cli/mirror_test.go b/internal/cli/mirror_test.go
+index 6e870f6..b6c9e88 100644
+--- a/internal/cli/mirror_test.go
++++ b/internal/cli/mirror_test.go
+@@ -231,7 +231,9 @@ func TestCommandSourcesFollowTheMirror(t *testing.T) {
+ 	purls := &mirror.PURLSource{}
+ 	sbom := &mirror.SBOMSource{}
+ 	for _, source := range []mirror.Source{purls, sbom} {
+-		useMirrorListing(source, m)
++		if err := useMirrorListing(source, m, ""); err != nil {
++			t.Fatal(err)
++		}
+ 	}
+ 	for name, disabled := range map[string]func(string) bool{"purls": purls.Disabled, "sbom": sbom.Disabled} {
+ 		if disabled == nil || !disabled("pypi") || disabled("npm") {
+@@ -239,3 +241,27 @@ func TestCommandSourcesFollowTheMirror(t *testing.T) {
+ 		}
+ 	}
+ }
++
++func TestCommandSourcesListFromTheRepository(t *testing.T) {
++	cfg := config.Default()
++	cfg.Upstream.Repositories = map[string]config.RepositoryUpstreams{
++		"corp": {"pypi": "https://pypi.corp.example", "pypi_download": "https://files.corp.example"},
++	}
++	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
++	proxy, images := server.NewMirrorProxy(cfg, nil, nil, logger)
++	m := newCommandMirror(cfg, proxy, images, nil, nil, logger, 1)
++	source := &mirror.PURLSource{}
++	if err := useMirrorListing(source, m, "corp"); err != nil {
++		t.Fatal(err)
++	}
++	versions, ok := source.Versions.(mirror.RegistryVersions)
++	if !ok {
++		t.Fatalf("source lists versions with %T", source.Versions)
++	}
++	if index, err := versions.URL("pypi", "demo"); err != nil || index != "https://pypi.corp.example" {
++		t.Errorf("source lists versions from %q (%v), not corp's index", index, err)
++	}
++	if err := useMirrorListing(&mirror.PURLSource{}, m, "other"); err == nil || !strings.Contains(err.Error(), `unknown repository "other"`) {
++		t.Errorf("unknown repository: %v", err)
++	}
++}
+diff --git a/internal/handler/pypi.go b/internal/handler/pypi.go
+index b80127d..58a8ef1 100644
+--- a/internal/handler/pypi.go
++++ b/internal/handler/pypi.go
+@@ -78,6 +78,14 @@ func (h *PyPIHandler) ForRepository(name string) *PyPIHandler {
+ 	return h
+ }
+ 
++// PyPIRepositoryFilename returns the file name the named repository name,
++// with these upstreams, caches a PyPI file under.
++func PyPIRepositoryFilename(name, upstreamURL, downloadURL, filename string) string {
++	return newRepositoryScope(name, "pypi",
++		configuredUpstreamURL(upstreamURL, pypiUpstream),
++		configuredUpstreamURL(downloadURL, pypiDownloadUpstream)).filename(filename)
++}
++
+ // Routes returns the HTTP handler for PyPI requests.
+ func (h *PyPIHandler) Routes() http.Handler {
+ 	mux := http.NewServeMux()
+diff --git a/internal/mirror/job.go b/internal/mirror/job.go
+index a42bbc0..0ffbbcb 100644
+--- a/internal/mirror/job.go
++++ b/internal/mirror/job.go
+@@ -44,6 +44,10 @@ type JobRequest struct {
+ 	Platforms []string `json:"platforms,omitempty"`
+ 	// Latest mirrors only the newest version of PURLs without a version.
+ 	Latest bool `json:"latest,omitempty"`
++	// Repository mirrors the PyPI packages from this named repository of
++	// upstream.repositories, cached as its /repo/{name}/pypi/ routes serve
++	// them.
++	Repository string `json:"repository,omitempty"`
+ }
+ 
+ // JobStore manages in-memory mirror jobs.
+@@ -207,13 +211,17 @@ func (js *JobStore) sourceFromRequest(req JobRequest) (Source, error) { //nolint
+ 	if _, err := ParsePlatforms(req.Platforms); err != nil {
+ 		return nil, err
+ 	}
++	versions, err := js.mirror.Lister(req.Repository)
++	if err != nil {
++		return nil, err
++	}
+ 	switch {
+ 	case len(req.PURLs) > 0 && len(req.SBOM) > 0:
+ 		return nil, fmt.Errorf("request must include only one of purls or sbom")
+ 	case len(req.PURLs) > 0:
+-		return &PURLSource{PURLs: req.PURLs, Versions: js.mirror.Versions, Latest: req.Latest, Platforms: req.Platforms, Disabled: js.mirror.Disabled}, nil
++		return &PURLSource{PURLs: req.PURLs, Versions: versions, Latest: req.Latest, Platforms: req.Platforms, Disabled: js.mirror.Disabled, Repository: req.Repository}, nil
+ 	case len(req.SBOM) > 0:
+-		return &SBOMSource{Data: req.SBOM, Versions: js.mirror.Versions, Latest: req.Latest, Platforms: req.Platforms, Disabled: js.mirror.Disabled}, nil
++		return &SBOMSource{Data: req.SBOM, Versions: versions, Latest: req.Latest, Platforms: req.Platforms, Disabled: js.mirror.Disabled, Repository: req.Repository}, nil
+ 	case req.Registry != "":
+ 		return nil, fmt.Errorf("registry mirroring is not yet implemented; use purls instead")
+ 	default:
+diff --git a/internal/mirror/mirror.go b/internal/mirror/mirror.go
+index d8aeb78..8a2a562 100644
+--- a/internal/mirror/mirror.go
++++ b/internal/mirror/mirror.go
+@@ -74,12 +74,42 @@ type Mirror struct {
+ 	// this reason instead of fetching it, so nothing is cached.
+ 	RefusePackages string
+ 
++	// Repositories are the named repositories of upstream.repositories that
++	// PyPI packages can be mirrored from, by name.
++	Repositories map[string]Repository
++
+ 	cran cranIndex
+ 	apk  apkIndexes
+ 	rpm  rpmIndexes
+ 	deb  debIndexes
+ }
+ 
++// Repository is a named repository that PyPI packages are mirrored from.
++type Repository struct {
++	// Versions lists and finds versions, with their files, in the
++	// repository's pypi upstream.
++	Versions VersionLister
++	// Filename returns the file name the repository caches a file under.
++	Filename func(filename string) string
++}
++
++// repositoryEcosystem is the ecosystem packages can be mirrored from a named
++// repository in.
++const repositoryEcosystem = "pypi"
++
++// Lister returns the lister for unversioned PURLs mirrored from repository,
++// or from the default upstreams when it is empty.
++func (m *Mirror) Lister(repository string) (VersionLister, error) { //nolint:ireturn // any lister will do
++	if repository == "" {
++		return m.Versions, nil
++	}
++	repo, ok := m.Repositories[repository]
++	if !ok {
++		return nil, fmt.Errorf("unknown repository %q: no upstream.repositories entry with %s", repository, repositoryEcosystem)
++	}
++	return repo.Versions, nil
++}
++
+ // New creates a new Mirror with the given dependencies.
+ func New(proxy *handler.Proxy, db *database.DB, store storage.Storage, logger *slog.Logger, workers int) *Mirror {
+ 	if workers < 1 {
+@@ -268,6 +298,10 @@ func (m *Mirror) mirrorOne(ctx context.Context, pv PackageVersion, tracker *prog
+ 		m.recordFailure(tracker, pv, err)
+ 		return
+ 	}
++	if pv.Repository != "" {
++		m.mirrorFromRepository(ctx, pv, tracker)
++		return
++	}
+ 	if isImageEcosystem(pv.Ecosystem) && m.Images != nil {
+ 		m.mirrorImage(ctx, pv, tracker)
+ 		return
+@@ -277,10 +311,7 @@ func (m *Mirror) mirrorOne(ctx context.Context, pv PackageVersion, tracker *prog
+ 		return
+ 	}
+ 	if m.RefusePackages != "" {
+-		tracker.failed.Add(1)
+-		tracker.addError(pv.Ecosystem, pv.Name, pv.Version, m.RefusePackages)
+-		m.logger.Warn("mirror refused",
+-			"ecosystem", pv.Ecosystem, "name", pv.Name, "version", pv.Version, "reason", m.RefusePackages)
++		m.refuse(tracker, pv)
+ 		return
+ 	}
+ 	if pv.fileURL != "" {
+@@ -296,7 +327,7 @@ func (m *Mirror) mirrorOne(ctx context.Context, pv PackageVersion, tracker *prog
+ 		return
+ 	}
+ 	if eco, ok := fileEcosystems[pv.Ecosystem]; ok {
+-		m.mirrorFiles(ctx, pv, eco, tracker)
++		m.mirrorFiles(ctx, pv, eco, fileSource{finder: m.versionFinder()}, tracker)
+ 		return
+ 	}
+ 	if pv.Ecosystem == "composer" {
+@@ -345,6 +376,38 @@ func (m *Mirror) mirrorOne(ctx context.Context, pv PackageVersion, tracker *prog
+ 	m.recordResult(tracker, pv, result)
+ }
+ 
++// mirrorFromRepository mirrors the files of a PyPI version from the named
++// repository pv names, cached as its /repo/{name}/pypi/ routes cache them.
++func (m *Mirror) mirrorFromRepository(ctx context.Context, pv PackageVersion, tracker *progressTracker) {
++	if m.RefusePackages != "" {
++		m.refuse(tracker, pv)
++		return
++	}
++	repo, ok := m.Repositories[pv.Repository]
++	if !ok {
++		m.recordFailure(tracker, pv, fmt.Errorf("unknown repository %q: no upstream.repositories entry with %s", pv.Repository, repositoryEcosystem))
++		return
++	}
++	if pv.Ecosystem != repositoryEcosystem {
++		m.recordFailure(tracker, pv, fmt.Errorf("only %s packages can be mirrored from a named repository", repositoryEcosystem))
++		return
++	}
++	finder, ok := repo.Versions.(VersionFinder)
++	if !ok {
++		m.recordFailure(tracker, pv, fmt.Errorf("repository %s can't find versions", pv.Repository))
++		return
++	}
++	m.mirrorFiles(ctx, pv, fileEcosystems[pv.Ecosystem], fileSource{finder: finder, filename: repo.Filename}, tracker)
++}
++
++// refuse fails pv with RefusePackages without fetching it.
++func (m *Mirror) refuse(tracker *progressTracker, pv PackageVersion) {
++	tracker.failed.Add(1)
++	tracker.addError(pv.Ecosystem, pv.Name, pv.Version, m.RefusePackages)
++	m.logger.Warn("mirror refused",
++		"ecosystem", pv.Ecosystem, "name", pv.Name, "version", pv.Version, "reason", m.RefusePackages)
++}
++
+ // turnedOff returns an error when disabled_ecosystems turns off ecosystem.
+ func (m *Mirror) turnedOff(ecosystem string) error {
+ 	if m.Disabled != nil && m.Disabled(ecosystem) {
+@@ -386,7 +449,7 @@ func (m *Mirror) recordResult(tracker *progressTracker, pv PackageVersion, resul
+ func (m *Mirror) mirrorComposer(ctx context.Context, pv PackageVersion, tracker *progressTracker) {
+ 	// Packagist names are lowercase, and so are the paths Composer requests.
+ 	name := strings.ToLower(pv.Name)
+-	v, err := m.findRelease(ctx, pv, name)
++	v, err := findRelease(ctx, m.versionFinder(), pv, name)
+ 	if err != nil {
+ 		m.recordFailure(tracker, pv, err)
+ 		return
+@@ -413,10 +476,17 @@ func (m *Mirror) mirrorComposer(ctx context.Context, pv PackageVersion, tracker
+ 	m.recordResult(tracker, pv, result)
+ }
+ 
++// fileSource is where mirrorFiles finds a version's files, and the file
++// name it caches each one under; a nil filename keeps the upstream's.
++type fileSource struct {
++	finder   VersionFinder
++	filename func(string) string
++}
++
+ // mirrorFiles mirrors every file of a version, or those its qualifiers
+ // select. Each file is cached under the name and version the download
+ // handler reads from its filename, so clients are served it.
+-func (m *Mirror) mirrorFiles(ctx context.Context, pv PackageVersion, eco fileEcosystem, tracker *progressTracker) {
++func (m *Mirror) mirrorFiles(ctx context.Context, pv PackageVersion, eco fileEcosystem, source fileSource, tracker *progressTracker) {
+ 	fail := func(err error) { m.recordFailure(tracker, pv, err) }
+ 	if eco.check != nil {
+ 		if err := eco.check(pv); err != nil {
+@@ -434,7 +504,7 @@ func (m *Mirror) mirrorFiles(ctx context.Context, pv PackageVersion, eco fileEco
+ 			return
+ 		}
+ 	}
+-	v, err := m.findRelease(ctx, sel, sel.Name)
++	v, err := findRelease(ctx, source.finder, sel, sel.Name)
+ 	if err != nil {
+ 		fail(fmt.Errorf("listing files: %w", err))
+ 		return
+@@ -450,6 +520,9 @@ func (m *Mirror) mirrorFiles(ctx context.Context, pv PackageVersion, eco fileEco
+ 			continue
+ 		}
+ 		matched++
++		if source.filename != nil {
++			filename = source.filename(filename)
++		}
+ 		result, err := m.proxy.Acquire(ctx, handler.ArtifactRequest{
+ 			Ecosystem: pv.Ecosystem, Name: name, Version: version, Filename: filename,
+ 			DownloadURL: file.URL, Digest: fileDigest(file.Integrity),
+@@ -494,11 +567,12 @@ func fileDigest(integrity string) string {
+ 	return ""
+ }
+ 
+-func (m *Mirror) findRelease(ctx context.Context, pv PackageVersion, name string) (registries.Version, error) {
++// findRelease returns the release pv was listed with, or finds it.
++func findRelease(ctx context.Context, finder VersionFinder, pv PackageVersion, name string) (registries.Version, error) {
+ 	if pv.release != nil && pv.release.Number == pv.Version {
+ 		return *pv.release, nil
+ 	}
+-	return m.versionFinder().FindVersion(ctx, pv.Ecosystem, name, pv.Version)
++	return finder.FindVersion(ctx, pv.Ecosystem, name, pv.Version)
+ }
+ 
+ // versionFinder finds versions where Versions lists them, so both come from
+diff --git a/internal/mirror/repository_test.go b/internal/mirror/repository_test.go
+new file mode 100644
+index 0000000..7df05cb
+--- /dev/null
++++ b/internal/mirror/repository_test.go
+@@ -0,0 +1,104 @@
++package mirror
++
++import (
++	"context"
++	"reflect"
++	"strings"
++	"testing"
++
++	"github.com/git-pkgs/registries"
++)
++
++func pypiRelease(host, number string) registries.Version {
++	file := "demo-" + number + "-py3-none-any.whl"
++	return registries.Version{Number: number, Artifacts: []registries.Artifact{{
++		URL:      "https://" + host + "/packages/ab/cd/" + file,
++		Filename: file,
++	}}}
++}
++
++// setupRepositoryMirror returns a mirror whose default upstream and corp
++// repository both publish demo 1.0.0.
++func setupRepositoryMirror(t *testing.T) (*Mirror, *servingFetcher) {
++	t.Helper()
++	m, fetcher := setupRefreshMirror(t, "wheel")
++	m.Versions = stubReleases{"pypi/demo": {pypiRelease("files.public.example", "1.0.0")}}
++	m.Repositories = map[string]Repository{"corp": {
++		Versions: stubReleases{"pypi/demo": {pypiRelease("files.corp.example", "1.0.0")}},
++		Filename: func(filename string) string { return "_repo/corp-0123456789abcdef/" + filename },
++	}}
++	return m, fetcher
++}
++
++func TestMirrorFromRepository(t *testing.T) {
++	m, fetcher := setupRepositoryMirror(t)
++	versions, err := m.Lister("corp")
++	if err != nil {
++		t.Fatal(err)
++	}
++	progress, err := m.Run(context.Background(), &PURLSource{PURLs: []string{"pkg:pypi/demo"}, Versions: versions, Repository: "corp"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if progress.Completed != 1 || progress.Failed != 0 {
++		t.Fatalf("progress = %+v, want one completed", progress)
++	}
++	if got := fetcher.fetched(); len(got) != 1 || !strings.HasPrefix(got[0], "https://files.corp.example/") {
++		t.Errorf("fetched %v, want corp's wheel only", got)
++	}
++	const wheel = "demo-1.0.0-py3-none-any.whl"
++	if record, err := m.db.GetArtifact("pkg:pypi/demo@1.0.0", "_repo/corp-0123456789abcdef/"+wheel); err != nil || record == nil {
++		t.Errorf("corp's wheel isn't cached under the repository's file name: %+v, %v", record, err)
++	}
++	if record, err := m.db.GetArtifact("pkg:pypi/demo@1.0.0", wheel); err != nil || record != nil {
++		t.Errorf("corp's wheel is cached as the default upstream's: %+v, %v", record, err)
++	}
++}
++
++func TestMirrorFromRepositoryRefusesOtherItems(t *testing.T) {
++	m, fetcher := setupRepositoryMirror(t)
++	tests := []struct {
++		item PackageVersion
++		want string
++	}{
++		{PackageVersion{Ecosystem: "npm", Name: "left-pad", Version: "1.3.0", Repository: "corp"}, "only pypi packages"},
++		{PackageVersion{Ecosystem: "pypi", Name: "demo", Version: "1.0.0", Repository: "other"}, `unknown repository "other"`},
++	}
++	for _, tt := range tests {
++		tracker := newProgressTracker()
++		m.mirrorOne(context.Background(), tt.item, tracker)
++		p := tracker.snapshot()
++		if p.Failed != 1 || len(p.Errors) != 1 || !strings.Contains(p.Errors[0].Error, tt.want) {
++			t.Errorf("%s: progress = %+v, want a failure saying %q", tt.item, p, tt.want)
++		}
++	}
++	if got := fetcher.fetched(); len(got) != 0 {
++		t.Errorf("fetched %v, want nothing", got)
++	}
++}
++
++func TestPURLSourceListsOnlyPyPIFromARepository(t *testing.T) {
++	versions := &fakeVersions{versions: []string{"1.0.0"}}
++	source := &PURLSource{PURLs: []string{"pkg:pypi/demo", "pkg:npm/left-pad", "pkg:npm/is-odd@3.0.1"}, Versions: versions, Repository: "corp"}
++
++	got := enumerate(t, source)
++
++	want := []PackageVersion{
++		{Ecosystem: "pypi", Name: "demo", Version: "1.0.0", Repository: "corp"},
++		{Ecosystem: "npm", Name: "left-pad", Repository: "corp"},
++		{Ecosystem: "npm", Name: "is-odd", Version: "3.0.1", Repository: "corp"},
++	}
++	if !reflect.DeepEqual(got, want) {
++		t.Errorf("items = %+v\nwant %+v", got, want)
++	}
++	if !reflect.DeepEqual(versions.asked, []string{"pypi/demo"}) {
++		t.Errorf("listed versions of %v, want only pypi/demo", versions.asked)
++	}
++}
++
++func TestJobStoreRejectsUnknownRepository(t *testing.T) {
++	js := newTestJobStore(t)
++	if _, err := js.Create(JobRequest{PURLs: []string{"pkg:pypi/demo@1.0.0"}, Repository: "corp"}); err == nil || !strings.Contains(err.Error(), `unknown repository "corp"`) {
++		t.Errorf("Create() error = %v, want unknown repository", err)
++	}
++}
+diff --git a/internal/mirror/source.go b/internal/mirror/source.go
+index be8f00e..5a3bda3 100644
+--- a/internal/mirror/source.go
++++ b/internal/mirror/source.go
+@@ -27,6 +27,9 @@ type PackageVersion struct {
+ 	Qualifiers map[string]string
+ 	// Platforms limit which platforms of an image index are mirrored.
+ 	Platforms []string
++	// Repository is the named repository of upstream.repositories the item
++	// is mirrored from; empty for the default upstreams.
++	Repository string
+ 	// variants, when set, limit the files of a version that are mirrored to
+ 	// those of these variants (see fileEcosystem.variants).
+ 	variants map[string]bool
+@@ -43,6 +46,9 @@ type PackageVersion struct {
+ }
+ 
+ func (pv PackageVersion) String() string {
++	if pv.Repository != "" {
++		return fmt.Sprintf("pkg:%s/%s@%s from repository %s", pv.Ecosystem, pv.Name, pv.Version, pv.Repository)
++	}
+ 	return fmt.Sprintf("pkg:%s/%s@%s", pv.Ecosystem, pv.Name, pv.Version)
+ }
+ 
+@@ -67,6 +73,10 @@ type PURLSource struct {
+ 	// Its unversioned PURLs aren't listed from the upstream: each yields
+ 	// one item, which Mirror refuses.
+ 	Disabled func(ecosystem string) bool
++	// Repository is the named repository every item is mirrored from, and
++	// Versions lists from. Unversioned PURLs of an ecosystem it can't be
++	// mirrored in aren't listed: each yields one item, which Mirror refuses.
++	Repository string
+ }
+ 
+ func (s *PURLSource) Enumerate(ctx context.Context, fn func(PackageVersion) error) error {
+@@ -74,6 +84,13 @@ func (s *PURLSource) Enumerate(ctx context.Context, fn func(PackageVersion) erro
+ 	if versions == nil {
+ 		versions = RegistryVersions{}
+ 	}
++	if s.Repository != "" {
++		emit := fn
++		fn = func(pv PackageVersion) error {
++			pv.Repository = s.Repository
++			return emit(pv)
++		}
++	}
+ 
+ 	for _, purlStr := range s.PURLs {
+ 		p, err := purl.Parse(purlStr)
+@@ -113,9 +130,10 @@ func (s *PURLSource) enumeratePURL(ctx context.Context, versions VersionLister,
+ 		return fn(pv)
+ 	}
+ 
+-	// A turned-off ecosystem's upstream isn't asked for versions; the one
+-	// unversioned item fails in Mirror.
+-	if s.Disabled != nil && s.Disabled(ecosystem) {
++	// A turned-off ecosystem's upstream isn't asked for versions, nor a
++	// repository for an ecosystem it isn't mirrored in; the one unversioned
++	// item fails in Mirror.
++	if (s.Disabled != nil && s.Disabled(ecosystem)) || (s.Repository != "" && ecosystem != repositoryEcosystem) {
+ 		return fn(PackageVersion{Ecosystem: ecosystem, Name: name, Namespace: namespace, Qualifiers: qualifiers})
+ 	}
+ 
+@@ -211,6 +229,8 @@ type SBOMSource struct {
+ 	// Its unversioned PURLs aren't listed from the upstream: each yields
+ 	// one item, which Mirror refuses.
+ 	Disabled func(ecosystem string) bool
++	// Repository is the named repository the packages are mirrored from.
++	Repository string
+ }
+ 
+ func (s *SBOMSource) Enumerate(ctx context.Context, fn func(PackageVersion) error) error {
+@@ -222,7 +242,7 @@ func (s *SBOMSource) Enumerate(ctx context.Context, fn func(PackageVersion) erro
+ 		return fmt.Errorf("parsing SBOM: %w", err)
+ 	}
+ 
+-	inner := &PURLSource{PURLs: purls, Versions: s.Versions, Latest: s.Latest, Platforms: s.Platforms, Disabled: s.Disabled}
++	inner := &PURLSource{PURLs: purls, Versions: s.Versions, Latest: s.Latest, Platforms: s.Platforms, Disabled: s.Disabled, Repository: s.Repository}
+ 	return inner.Enumerate(ctx, fn)
+ }
+ 
+diff --git a/internal/server/mirror_versions.go b/internal/server/mirror_versions.go
+index ba76584..47525ac 100644
+--- a/internal/server/mirror_versions.go
++++ b/internal/server/mirror_versions.go
+@@ -43,10 +43,12 @@ func (s *Server) newMirror(proxy *handler.Proxy, workers int) *mirror.Mirror {
+ // UseMirrorUpstreams points m at the configured upstreams: it lists
+ // versions from them, through client, fetches Julia packages from
+ // upstream.julia, Alpine packages from upstream.apk, RPM packages from
+-// upstream.rpm and Debian packages from upstream.debian and
+-// upstream.debian_repositories.
++// upstream.rpm, Debian packages from upstream.debian and
++// upstream.debian_repositories, and PyPI packages of a named repository
++// from upstream.repositories.
+ func UseMirrorUpstreams(m *mirror.Mirror, upstream config.UpstreamConfig, client *http.Client) {
+ 	m.Versions = NewMirrorVersions(upstream, client)
++	m.Repositories = mirrorRepositories(upstream.Repositories, client)
+ 	m.JuliaUpstream = upstream.Julia
+ 	m.APKRepositories = upstream.APK
+ 	m.RPMUpstream = upstream.RPM
+@@ -55,6 +57,29 @@ func UseMirrorUpstreams(m *mirror.Mirror, upstream config.UpstreamConfig, client
+ 	m.DebianRepositories = upstream.DebianRepositories
+ }
+ 
++// mirrorRepositories returns the named repositories PyPI packages can be
++// mirrored from, listing versions through client.
++func mirrorRepositories(repositories map[string]config.RepositoryUpstreams, client *http.Client) map[string]mirror.Repository {
++	mirrored := make(map[string]mirror.Repository)
++	for name, repo := range repositories {
++		index, ok := repo["pypi"]
++		if !ok {
++			continue
++		}
++		index = strings.TrimSuffix(index, "/")
++		mirrored[name] = mirror.Repository{
++			Versions: mirror.RegistryVersions{
++				Client: registries.NewClient(registries.WithHTTPClient(client)),
++				URL:    func(string, string) (string, error) { return index, nil },
++			},
++			Filename: func(filename string) string {
++				return handler.PyPIRepositoryFilename(name, repo["pypi"], repo["pypi_download"], filename)
++			},
++		}
++	}
++	return mirrored
++}
++
+ // mirrorVersionsURL returns the registry base URL to list a package's
+ // versions from: the upstream the proxy serves it from, where that upstream
+ // has the API the registries client reads. An empty URL means the public
+diff --git a/internal/server/repositories_mirror_test.go b/internal/server/repositories_mirror_test.go
+new file mode 100644
+index 0000000..c7c681a
+--- /dev/null
++++ b/internal/server/repositories_mirror_test.go
+@@ -0,0 +1,187 @@
++package server
++
++import (
++	"bytes"
++	"context"
++	"crypto/sha256"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"log/slog"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"path/filepath"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/git-pkgs/proxy/internal/config"
++	"github.com/git-pkgs/proxy/internal/mirror"
++)
++
++// pypiMirrorUpstream serves demo 1.0.0 as a PyPI index with the JSON API
++// does, its wheel saying which upstream sent it, and counts the requests
++// for each path.
++func pypiMirrorUpstream(t *testing.T, source string) (*httptest.Server, func(string) int) {
++	t.Helper()
++	const wheel = "/files/packages/ab/cd/demo-1.0.0-py3-none-any.whl"
++	body := source + " wheel demo-1.0.0"
++	sum := sha256.Sum256([]byte(body))
++	var mu sync.Mutex
++	counts := make(map[string]int)
++	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		mu.Lock()
++		counts[r.URL.Path]++
++		mu.Unlock()
++		switch r.URL.Path {
++		case "/pypi/pypi/demo/json":
++			w.Header().Set("Content-Type", "application/json")
++			_, _ = fmt.Fprintf(w, `{"info":{"name":"demo","version":"1.0.0"},"releases":{"1.0.0":[{"filename":"demo-1.0.0-py3-none-any.whl","url":%q,"digests":{"sha256":%q},"upload_time_iso_8601":"2026-01-01T00:00:00Z"}]}}`,
++				"http://"+r.Host+wheel, hex.EncodeToString(sum[:]))
++		case "/pypi/simple/demo/":
++			w.Header().Set("Content-Type", "text/html")
++			_, _ = fmt.Fprintf(w, `<html><body><a href="http://%s%s#sha256=%s">demo-1.0.0-py3-none-any.whl</a></body></html>`,
++				r.Host, wheel, hex.EncodeToString(sum[:]))
++		case wheel:
++			_, _ = io.WriteString(w, body)
++		default:
++			http.NotFound(w, r)
++		}
++	}))
++	t.Cleanup(upstream.Close)
++	return upstream, func(path string) int {
++		mu.Lock()
++		defer mu.Unlock()
++		return counts[path]
++	}
++}
++
++// A mirror job for a named repository fetches from the repository's
++// upstreams and caches files as its /repo/{name}/pypi/ routes serve them.
++func TestMirrorAPIFromNamedRepository(t *testing.T) {
++	const wheel = "/files/packages/ab/cd/demo-1.0.0-py3-none-any.whl"
++	public, publicCounts := pypiMirrorUpstream(t, "public")
++	corp, corpCounts := pypiMirrorUpstream(t, "corp")
++	listener, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = listener.Close() })
++	cfg := config.Default()
++	cfg.BaseURL = "http://" + listener.Addr().String()
++	cfg.Database.Path = filepath.Join(t.TempDir(), "cache.db")
++	cfg.Storage.URL = "file://" + t.TempDir()
++	cfg.MirrorAPI = true
++	cfg.Upstream.AllowLoopback = true
++	cfg.Upstream.PyPI = public.URL + "/pypi"
++	cfg.Upstream.PyPIDownload = public.URL + "/files"
++	cfg.Upstream.Repositories = map[string]config.RepositoryUpstreams{
++		"corp":        {"pypi": corp.URL + "/pypi", "pypi_download": corp.URL + "/files"},
++		"crates-only": {"cargo": corp.URL + "/cargo", "cargo_download": corp.URL + "/crates"},
++	}
++	if err := cfg.Validate(); err != nil {
++		t.Fatal(err)
++	}
++	s, err := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), BuildInfo{})
++	if err != nil {
++		t.Fatal(err)
++	}
++	done := make(chan error, 1)
++	go func() { done <- s.Start(listener) }()
++	client := &http.Client{Timeout: 5 * time.Second}
++	defer func() {
++		client.CloseIdleConnections()
++		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++		defer cancel()
++		if err := s.Shutdown(ctx); err != nil {
++			t.Error(err)
++		}
++		if err := <-done; !errors.Is(err, http.ErrServerClosed) {
++			t.Error(err)
++		}
++	}()
++
++	for _, repository := range []string{"other", "crates-only"} {
++		if status, _ := startMirrorJob(t, client, cfg.BaseURL, repository); status != http.StatusBadRequest {
++			t.Errorf("mirror job for repository %s: status %d, want 400", repository, status)
++		}
++	}
++	status, id := startMirrorJob(t, client, cfg.BaseURL, "corp")
++	if status != http.StatusAccepted {
++		t.Fatalf("mirror job: status %d", status)
++	}
++	if job := waitForMirrorJob(t, client, cfg.BaseURL, id); job.State != mirror.JobStateComplete || job.Progress.Completed != 1 || job.Progress.Failed != 0 {
++		t.Fatalf("mirror job = %+v, want one completed", job)
++	}
++	if corp, public := corpCounts(wheel), publicCounts(wheel); corp != 1 || public != 0 {
++		t.Fatalf("mirror fetched corp's wheel %d and the public one %d times, want 1 and 0", corp, public)
++	}
++
++	get := func(path string) string {
++		t.Helper()
++		resp, err := client.Get(cfg.BaseURL + path)
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer func() { _ = resp.Body.Close() }()
++		body, err := io.ReadAll(resp.Body)
++		if err != nil || resp.StatusCode != http.StatusOK {
++			t.Fatalf("%s: status %d, %v", path, resp.StatusCode, err)
++		}
++		return string(body)
++	}
++	if body := get("/repo/corp/pypi/packages/packages/ab/cd/demo-1.0.0-py3-none-any.whl"); body != "corp wheel demo-1.0.0" {
++		t.Errorf("corp route served %q", body)
++	}
++	if n := corpCounts(wheel); n != 1 {
++		t.Errorf("corp route fetched the mirrored wheel again: %d fetches", n)
++	}
++	if body := get("/pypi/packages/packages/ab/cd/demo-1.0.0-py3-none-any.whl"); body != "public wheel demo-1.0.0" {
++		t.Errorf("default route served %q", body)
++	}
++}
++
++func startMirrorJob(t *testing.T, client *http.Client, baseURL, repository string) (int, string) {
++	t.Helper()
++	body, err := json.Marshal(mirror.JobRequest{PURLs: []string{"pkg:pypi/demo"}, Repository: repository})
++	if err != nil {
++		t.Fatal(err)
++	}
++	resp, err := client.Post(baseURL+"/api/mirror", "application/json", bytes.NewReader(body))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer func() { _ = resp.Body.Close() }()
++	var created struct {
++		ID string `json:"id"`
++	}
++	_ = json.NewDecoder(resp.Body).Decode(&created)
++	return resp.StatusCode, created.ID
++}
++
++func waitForMirrorJob(t *testing.T, client *http.Client, baseURL, id string) mirror.Job {
++	t.Helper()
++	deadline := time.Now().Add(10 * time.Second)
++	for {
++		resp, err := client.Get(baseURL + "/api/mirror/" + id)
++		if err != nil {
++			t.Fatal(err)
++		}
++		var job mirror.Job
++		err = json.NewDecoder(resp.Body).Decode(&job)
++		_ = resp.Body.Close()
++		if err != nil {
++			t.Fatal(err)
++		}
++		if job.State != mirror.JobStatePending && job.State != mirror.JobStateRunning {
++			return job
++		}
++		if time.Now().After(deadline) {
++			t.Fatalf("mirror job still %s", job.State)
++		}
++		time.Sleep(20 * time.Millisecond)
++	}
++}
+-- 
+2.43.0
+
