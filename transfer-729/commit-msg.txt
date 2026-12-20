@@ -1,0 +1,7 @@
+Document moving a git cache to another site
+
+An offline upstream now leaves a directory of its name at another URL in
+place at startup and logs the name to rename it to, since a cache copied
+from another site looks the same as a repointed upstream's. `proxy git
+cache-dir <name> <url>` prints that name. docs/configuration.md describes
+the procedure.
