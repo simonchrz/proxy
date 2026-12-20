@@ -1,0 +1,1 @@
+Fixed in <SHA>: the docs now say a cache filled through github.com or bitbucket.org holds lowercased paths, that an entry at another host returns 404 for mixed-case clone URLs after the rename, and that keeping `https://github.com` as the offline entry's URL serves every spelling.
