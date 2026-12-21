@@ -1,0 +1,335 @@
+From 088c0b6b6b4c04a55c4e5b6faddde36dab37752b Mon Sep 17 00:00:00 2001
+From: Simon Chrzanowski <simonch@gmx.de>
+Date: Mon, 21 Dec 2026 10:40:35 +0000
+Subject: [PATCH] Address review of the repository maps
+
+Drop the startup warning for the old maps until it is decided whether
+they go or stay as aliases. Mount only entries serving Cargo or PyPI at
+/repo/{name}/, so a map-only entry may keep a name its map takes. Keep
+git.offline when a second Validate finds the git entries it added, and
+read a bare git URL in JSON through GitUpstream.UnmarshalJSON.
+---
+ docs/configuration.md                   |  3 +-
+ internal/config/config.go               |  3 -
+ internal/config/mirror.go               |  1 -
+ internal/config/repositories.go         | 81 +++++--------------------
+ internal/config/repositories_test.go    | 37 ++---------
+ internal/server/repositories.go         |  5 +-
+ internal/server/repository_maps_test.go | 18 +++---
+ 7 files changed, 37 insertions(+), 111 deletions(-)
+
+diff --git a/docs/configuration.md b/docs/configuration.md
+index 2246185..8903fdf 100644
+--- a/docs/configuration.md
++++ b/docs/configuration.md
+@@ -1604,8 +1604,7 @@ Each of these checks an entry's name by its own rules, as it did in its map:
+ a Maven name can't be the first segment of a group ID such as `org`, and a
+ Debian name can't be one of the archive's own directories. `maven_routes`
+ names the entries it routes to, which need a `maven` key. The old maps still
+-work, and the proxy warns at startup for each one that holds an entry of its
+-own. Setting the same name in a map and in `upstream.repositories` with
++work. Setting the same name in a map and in `upstream.repositories` with
+ different values stops the proxy at startup. A map the proxy fills with a
+ default when it is empty, such as `upstream.apk`, counts entries from
+ `upstream.repositories` too, so an `apk` key replaces the default
+diff --git a/internal/config/config.go b/internal/config/config.go
+index ada21e2..a84e64f 100644
+--- a/internal/config/config.go
++++ b/internal/config/config.go
+@@ -957,9 +957,6 @@ type UpstreamConfig struct {
+ 	// in for its entries in the named maps of the others; see
+ 	// RepositoryUpstreams.
+ 	Repositories map[string]RepositoryUpstreams `json:"repositories" yaml:"repositories"`
+-	// repositoriesApplied and standaloneMaps are set by applyRepositories.
+-	repositoriesApplied bool
+-	standaloneMaps      []string
+ 
+ 	// RPM is the upstream RPM repository base URL.
+ 	// Default: https://dl.fedoraproject.org/pub/fedora/linux
+diff --git a/internal/config/mirror.go b/internal/config/mirror.go
+index 0fe3f6b..dd14787 100644
+--- a/internal/config/mirror.go
++++ b/internal/config/mirror.go
+@@ -147,7 +147,6 @@ func (c *Config) Warnings() []string {
+ 	if c.Mirror.Refresh != nil && !c.CacheMetadata {
+ 		warnings = append(warnings, "mirror.refresh without cache_metadata does not refresh Debian, Alpine or RPM packages: their indexes are found through the metadata cache")
+ 	}
+-	warnings = append(warnings, c.Upstream.repositoryWarnings()...)
+ 	for _, scope := range c.Upstream.authWithoutCredentials() {
+ 		warnings = append(warnings, fmt.Sprintf("upstream.auth %q has nothing to send, so requests under it go out without credentials: its token, username, header name or header value is empty, after expanding ${VAR} references", scope))
+ 	}
+diff --git a/internal/config/repositories.go b/internal/config/repositories.go
+index ab28202..0930757 100644
+--- a/internal/config/repositories.go
++++ b/internal/config/repositories.go
+@@ -3,7 +3,6 @@ package config
+ import (
+ 	"encoding/json"
+ 	"fmt"
+-	"iter"
+ 	"maps"
+ 	"reflect"
+ 	"regexp"
+@@ -108,12 +107,7 @@ func (r *RepositoryUpstreams) UnmarshalJSON(data []byte) error {
+ 	if err := json.Unmarshal(data, &raw); err != nil {
+ 		return err
+ 	}
+-	return readRepository(r, raw, func(value json.RawMessage, into any) error {
+-		if git, ok := into.(*GitUpstream); ok && strings.HasPrefix(string(value), `"`) {
+-			return json.Unmarshal(value, &git.URL)
+-		}
+-		return json.Unmarshal(value, into)
+-	})
++	return readRepository(r, raw, func(value json.RawMessage, into any) error { return json.Unmarshal(value, into) })
+ }
+ 
+ func readRepository[V any](r *RepositoryUpstreams, raw map[string]V, decode func(V, any) error) error {
+@@ -166,6 +160,12 @@ func (r RepositoryUpstreams) MarshalJSON() ([]byte, error) {
+ 	return json.Marshal(out)
+ }
+ 
++// ServedAtRepo reports whether the entry is served at /repo/{name}/, which
++// it is when it sets the index URL of one of RepositoryEcosystems.
++func (r RepositoryUpstreams) ServedAtRepo() bool {
++	return slices.ContainsFunc(RepositoryEcosystems, func(eco RepositoryEcosystem) bool { return r.Has(eco.Key) })
++}
++
+ // Has reports whether the entry sets key.
+ func (r RepositoryUpstreams) Has(key string) bool {
+ 	if _, ok := r.URLs[key]; ok {
+@@ -178,13 +178,8 @@ func (r RepositoryUpstreams) Has(key string) bool {
+ }
+ 
+ // applyRepositories adds the entries of upstream.repositories to the maps
+-// their keys stand in for, which the ecosystems are served from. The first
+-// call notes the maps that hold entries of their own, for Warnings.
++// their keys stand in for, which the ecosystems are served from.
+ func (u *UpstreamConfig) applyRepositories() error {
+-	if !u.repositoriesApplied {
+-		u.repositoriesApplied = true
+-		u.standaloneMaps = u.mapsBesideRepositories()
+-	}
+ 	for _, name := range slices.Sorted(maps.Keys(u.Repositories)) {
+ 		repo := u.Repositories[name]
+ 		for _, m := range repositoryMaps {
+@@ -202,7 +197,12 @@ func (u *UpstreamConfig) applyRepositories() error {
+ 			}
+ 		}
+ 		if repo.Git != nil {
+-			if err := addRepositoryEntry(&u.Git, "upstream.git", name, repositoryGitKey, *repo.Git); err != nil {
++			git := *repo.Git
++			// git.offline sets Offline on the entries a first call added.
++			if existing, ok := u.Git[name]; ok && existing.Offline {
++				git.Offline = true
++			}
++			if err := addRepositoryEntry(&u.Git, "upstream.git", name, repositoryGitKey, git); err != nil {
+ 				return err
+ 			}
+ 		}
+@@ -223,51 +223,6 @@ func addRepositoryEntry[V any](entries *map[string]V, field, name, key string, v
+ 	return nil
+ }
+ 
+-// mapsBesideRepositories returns the maps holding an entry that
+-// upstream.repositories doesn't.
+-func (u *UpstreamConfig) mapsBesideRepositories() []string {
+-	var fields []string
+-	for _, m := range repositoryMaps {
+-		if u.holdsOwnEntry(maps.Keys(*m.urls(u)), m.key) {
+-			fields = append(fields, m.field)
+-		}
+-	}
+-	for _, l := range repositoryLists {
+-		if u.holdsOwnEntry(maps.Keys(*l.lists(u)), l.key) {
+-			fields = append(fields, l.field)
+-		}
+-	}
+-	if u.holdsOwnEntry(maps.Keys(u.Git), repositoryGitKey) {
+-		fields = append(fields, "upstream.git")
+-	}
+-	return fields
+-}
+-
+-func (u *UpstreamConfig) holdsOwnEntry(names iter.Seq[string], key string) bool {
+-	for name := range names {
+-		if !u.Repositories[name].Has(key) {
+-			return true
+-		}
+-	}
+-	return false
+-}
+-
+-// repositoryWarnings returns a warning for each map whose entries can move
+-// into upstream.repositories.
+-func (u *UpstreamConfig) repositoryWarnings() []string {
+-	var warnings []string
+-	for _, field := range u.standaloneMaps {
+-		key := strings.TrimPrefix(field, "upstream.")
+-		for _, m := range repositoryMaps {
+-			if m.field == field {
+-				key = m.key
+-			}
+-		}
+-		warnings = append(warnings, fmt.Sprintf("%s can move into upstream.repositories: give each entry as upstream.repositories.{name}.%s", field, key))
+-	}
+-	return warnings
+-}
+-
+ func (u *UpstreamConfig) validateRepositories() error {
+ 	known := map[string]bool{repositoryGitKey: true}
+ 	for _, eco := range RepositoryEcosystems {
+@@ -293,16 +248,12 @@ func (u *UpstreamConfig) validateRepositories() error {
+ 				return err
+ 			}
+ 		}
+-		servedAtRepo := false
+ 		for _, eco := range RepositoryEcosystems {
+-			_, hasIndex := repo.URLs[eco.Key]
+-			_, hasDownload := repo.URLs[eco.DownloadKey]
+-			if hasIndex != hasDownload {
++			if repo.Has(eco.Key) != repo.Has(eco.DownloadKey) {
+ 				return fmt.Errorf("%s: set both %s and %s", field, eco.Key, eco.DownloadKey)
+ 			}
+-			servedAtRepo = servedAtRepo || hasIndex
+ 		}
+-		if servedAtRepo && !repositoryName.MatchString(name) {
++		if repo.ServedAtRepo() && !repositoryName.MatchString(name) {
+ 			return fmt.Errorf("invalid upstream.repositories name %q: an entry served at /repo/{name}/ takes lowercase letters, digits, hyphens or underscores", name)
+ 		}
+ 	}
+diff --git a/internal/config/repositories_test.go b/internal/config/repositories_test.go
+index 34b2b10..335afce 100644
+--- a/internal/config/repositories_test.go
++++ b/internal/config/repositories_test.go
+@@ -85,7 +85,8 @@ func loadRepositoriesConfig(t *testing.T, name, data string) (*Config, error) {
+ // The keys of an entry stand in for the entry's name in the named maps,
+ // which their ecosystems keep serving from.
+ func TestRepositoriesStandInForNamedMaps(t *testing.T) {
+-	const yamlConfig = `upstream:
++	const yamlConfig = `git: {offline: true}
++upstream:
+   repositories:
+     alpine: {apk: https://apk.example.com/alpine}
+     grails: {maven: https://repo.grails.org/grails/restricted}
+@@ -103,7 +104,7 @@ func TestRepositoriesStandInForNamedMaps(t *testing.T) {
+       git: {url: https://github.com, repos: [git-pkgs/*]}
+     gitlab: {git: https://gitlab.com}
+ `
+-	const jsonConfig = `{"upstream": {"repositories": {
++	const jsonConfig = `{"git": {"offline": true}, "upstream": {"repositories": {
+   "alpine": {"apk": "https://apk.example.com/alpine"},
+   "grails": {"maven": "https://repo.grails.org/grails/restricted"},
+   "security": {"debian": "https://security.debian.org/debian-security"},
+@@ -148,8 +149,8 @@ func TestRepositoriesStandInForNamedMaps(t *testing.T) {
+ 				t.Errorf("list keys not added: oci_mirrors %v, generic_paths %v, generic_artifacts %v, git repos %v",
+ 					u.OCIMirrors, u.GenericPaths, u.GenericArtifacts, u.Git["github"].Repos)
+ 			}
+-			if warnings := cfg.Warnings(); slices.ContainsFunc(warnings, func(w string) bool { return strings.Contains(w, "upstream.repositories") }) {
+-				t.Errorf("warnings = %v, want none about upstream.repositories", warnings)
++			if !u.Git["github"].Offline || !u.Git["gitlab"].Offline {
++				t.Errorf("git.offline not applied: github %v, gitlab %v", u.Git["github"].Offline, u.Git["gitlab"].Offline)
+ 			}
+ 		})
+ 	}
+@@ -193,34 +194,6 @@ func TestRepositoriesConflictWithNamedMaps(t *testing.T) {
+ 	}
+ }
+ 
+-func TestNamedMapsWarnUntilTheyMove(t *testing.T) {
+-	cfg, err := loadRepositoriesConfig(t, "config.yaml", `upstream:
+-  generic_defaults: true
+-  maven_repositories: {grails: https://repo.grails.org/grails/restricted}
+-  oci: {ghcr: https://ghcr.io}
+-  oci_mirrors: {ghcr: [ghcr.io]}
+-  repositories:
+-    quay: {oci: https://quay.io}
+-`)
+-	if err != nil {
+-		t.Fatal(err)
+-	}
+-	var got []string
+-	for _, w := range cfg.Warnings() {
+-		if strings.Contains(w, "can move into upstream.repositories") {
+-			got = append(got, w)
+-		}
+-	}
+-	want := []string{
+-		"upstream.maven_repositories can move into upstream.repositories: give each entry as upstream.repositories.{name}.maven",
+-		"upstream.oci can move into upstream.repositories: give each entry as upstream.repositories.{name}.oci",
+-		"upstream.oci_mirrors can move into upstream.repositories: give each entry as upstream.repositories.{name}.oci_mirrors",
+-	}
+-	if !slices.Equal(got, want) {
+-		t.Errorf("warnings = %q\nwant %q", got, want)
+-	}
+-}
+-
+ // Each ecosystem checks the names of its entries by its own rules; the
+ // plain /repo/{name}/ rule holds only where an entry is served there.
+ func TestRepositoryNamesFollowTheirEcosystem(t *testing.T) {
+diff --git a/internal/server/repositories.go b/internal/server/repositories.go
+index de91be6..acd7a95 100644
+--- a/internal/server/repositories.go
++++ b/internal/server/repositories.go
+@@ -13,11 +13,14 @@ import (
+ )
+ 
+ // mountRepositories mounts each named repository of upstream.repositories
+-// at /repo/{name}/ on r, which is served at baseURL: the server's root, or a
++// that serves an ecosystem there at /repo/{name}/ on r, which is served at baseURL: the server's root, or a
+ // cooldown profile's /cooldown/{profile}/, so a profile's policy applies to
+ // its repositories too.
+ func (s *Server) mountRepositories(r chi.Router, proxy *handler.Proxy, baseURL string) {
+ 	for _, name := range slices.Sorted(maps.Keys(s.cfg.Upstream.Repositories)) {
++		if !s.cfg.Upstream.Repositories[name].ServedAtRepo() {
++			continue
++		}
+ 		prefix := "/repo/" + name
+ 		repo := chi.NewRouter()
+ 		protocol.MountRepository(repo, proxy, s.cfg, name, strings.TrimRight(baseURL, "/")+prefix)
+diff --git a/internal/server/repository_maps_test.go b/internal/server/repository_maps_test.go
+index 0f5ca0d..e8ffc3b 100644
+--- a/internal/server/repository_maps_test.go
++++ b/internal/server/repository_maps_test.go
+@@ -11,8 +11,9 @@ import (
+ )
+ 
+ // An upstream.repositories entry for an ecosystem with a named map is
+-// served where the map's entries are, and the upstreams page lists it
+-// under its key in the entry.
++// served where the map's entries are, under a name its map takes, and the
++// upstreams page lists it under its key in the entry. Only entries for
++// Cargo or PyPI are served at /repo/{name}/.
+ func TestRepositoryEntryServedAsNamedMapEntry(t *testing.T) {
+ 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+ 		_, _ = io.WriteString(w, "served "+r.URL.Path)
+@@ -20,19 +21,22 @@ func TestRepositoryEntryServedAsNamedMapEntry(t *testing.T) {
+ 	t.Cleanup(upstream.Close)
+ 	cfg, _ := startGitTestServer(t, func(cfg *config.Config) {
+ 		cfg.Upstream.Repositories = map[string]config.RepositoryUpstreams{
+-			"tools": {URLs: map[string]string{"generic": upstream.URL}, GenericPaths: []string{"releases/**"}},
++			"Tools.Mirror{": {URLs: map[string]string{"generic": upstream.URL}, GenericPaths: []string{"releases/**"}},
+ 		}
+ 	})
+ 
+-	if status, body := request(t, http.MethodGet, cfg.BaseURL+"/generic/tools/releases/v1/notes.txt", "", nil); status != http.StatusOK || body != "served /releases/v1/notes.txt" {
++	if status, body := request(t, http.MethodGet, cfg.BaseURL+"/generic/Tools.Mirror%7B/releases/v1/notes.txt", "", nil); status != http.StatusOK || body != "served /releases/v1/notes.txt" {
+ 		t.Errorf("listed path: status %d, body %q", status, body)
+ 	}
+-	if status, _ := request(t, http.MethodGet, cfg.BaseURL+"/generic/tools/admin", "", nil); status != http.StatusNotFound {
++	if status, _ := request(t, http.MethodGet, cfg.BaseURL+"/generic/Tools.Mirror%7B/admin", "", nil); status != http.StatusNotFound {
+ 		t.Errorf("path outside generic_paths: status %d, want 404", status)
+ 	}
++	if status, _ := request(t, http.MethodGet, cfg.BaseURL+"/repo/Tools.Mirror%7B/generic/releases/v1/notes.txt", "", nil); status != http.StatusNotFound {
++		t.Errorf("/repo/ path: status %d, want 404", status)
++	}
+ 	status, body := request(t, http.MethodGet, cfg.BaseURL+"/ui/upstreams", "", nil)
+-	if status != http.StatusOK || !strings.Contains(body, "upstream.repositories.tools.generic") || strings.Contains(body, "upstream.generic · tools") {
+-		t.Errorf("upstreams page doesn't list the entry under upstream.repositories.tools.generic: status %d", status)
++	if status != http.StatusOK || !strings.Contains(body, "upstream.repositories.Tools.Mirror{.generic") || strings.Contains(body, "upstream.generic · Tools.Mirror{") {
++		t.Errorf("upstreams page doesn't list the entry under upstream.repositories.Tools.Mirror{.generic: status %d", status)
+ 	}
+ }
+ 
+-- 
+2.43.0
+
