@@ -1,0 +1,1 @@
+Fixed in {SHA}: `git.offline` now also sets `Offline` on the git entries of `upstream.repositories`, so the second Validate compares equal entries without ignoring `Offline`. An `upstream.git` entry with `offline: true` and an `upstream.repositories` entry without it are a conflict again; `TestRepositoriesConflictWithNamedMaps` covers that case.

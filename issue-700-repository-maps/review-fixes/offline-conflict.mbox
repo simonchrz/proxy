@@ -1,0 +1,72 @@
+From fe6e0288bc5f96fc7c0c51a3f1865e1a18d195b7 Mon Sep 17 00:00:00 2001
+From: Simon Chrzanowski <simonch@gmx.de>
+Date: Mon, 21 Dec 2026 15:27:31 +0000
+Subject: [PATCH] Keep a different git offline setting a conflict
+
+git.offline now sets Offline on the git entries of upstream.repositories
+as well, so a second Validate finds the entries it added unchanged
+without ignoring Offline: an upstream.git entry set offline and an
+upstream.repositories entry that isn't stop the proxy at startup again.
+---
+ internal/config/config.go            | 6 ++++++
+ internal/config/repositories.go      | 7 +------
+ internal/config/repositories_test.go | 8 ++++++++
+ 3 files changed, 15 insertions(+), 6 deletions(-)
+
+diff --git a/internal/config/config.go b/internal/config/config.go
+index a84e64f..43c335d 100644
+--- a/internal/config/config.go
++++ b/internal/config/config.go
+@@ -2162,6 +2162,12 @@ func (c *Config) validateComponents() error {
+ 			git.Offline = true
+ 			c.Upstream.Git[name] = git
+ 		}
++		// So a second Validate finds the entries it added unchanged.
++		for _, repo := range c.Upstream.Repositories {
++			if repo.Git != nil {
++				repo.Git.Offline = true
++			}
++		}
+ 	}
+ 
+ 	if err := c.Hex.Signing.Validate(); err != nil {
+diff --git a/internal/config/repositories.go b/internal/config/repositories.go
+index 0930757..d78b7cb 100644
+--- a/internal/config/repositories.go
++++ b/internal/config/repositories.go
+@@ -197,12 +197,7 @@ func (u *UpstreamConfig) applyRepositories() error {
+ 			}
+ 		}
+ 		if repo.Git != nil {
+-			git := *repo.Git
+-			// git.offline sets Offline on the entries a first call added.
+-			if existing, ok := u.Git[name]; ok && existing.Offline {
+-				git.Offline = true
+-			}
+-			if err := addRepositoryEntry(&u.Git, "upstream.git", name, repositoryGitKey, git); err != nil {
++			if err := addRepositoryEntry(&u.Git, "upstream.git", name, repositoryGitKey, *repo.Git); err != nil {
+ 				return err
+ 			}
+ 		}
+diff --git a/internal/config/repositories_test.go b/internal/config/repositories_test.go
+index 335afce..4bfeeaf 100644
+--- a/internal/config/repositories_test.go
++++ b/internal/config/repositories_test.go
+@@ -192,6 +192,14 @@ func TestRepositoriesConflictWithNamedMaps(t *testing.T) {
+ `); err != nil {
+ 		t.Fatalf("the same entry in both: %v", err)
+ 	}
++	_, err = loadRepositoriesConfig(t, "config.yaml", `upstream:
++  git: {github: {url: https://github.com, offline: true}}
++  repositories:
++    github: {git: https://github.com}
++`)
++	if err == nil || !strings.Contains(err.Error(), "upstream.git.github and upstream.repositories.github.git are both set") {
++		t.Fatalf("Validate error = %v, want both set for a different offline", err)
++	}
+ }
+ 
+ // Each ecosystem checks the names of its entries by its own rules; the
+-- 
+2.43.0
+
