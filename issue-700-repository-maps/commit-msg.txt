@@ -1,0 +1,9 @@
+Take the named upstream maps as upstream.repositories keys
+
+An upstream.repositories entry now also takes apk, arch, debian, freebsd,
+generic (with generic_artifacts and generic_paths), git, helm, maven and
+oci (with oci_mirrors). Each key stands in for the entry's name in the map
+it replaces, so the ecosystem keeps serving it at the same path, under the
+same cache keys and by the same name rules. The maps still work; the proxy
+warns for each one that holds an entry of its own, and refuses a name set
+in both with different values.

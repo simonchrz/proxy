@@ -1,0 +1,990 @@
+From 8b7fa1b890227c7d7c49bad3501a3c97c3ffed42 Mon Sep 17 00:00:00 2001
+From: Simon Chrzanowski <simonch@gmx.de>
+Date: Mon, 21 Dec 2026 06:05:52 +0000
+Subject: [PATCH] Take the named upstream maps as upstream.repositories keys
+
+An upstream.repositories entry now also takes apk, arch, debian, freebsd,
+generic (with generic_artifacts and generic_paths), git, helm, maven and
+oci (with oci_mirrors). Each key stands in for the entry's name in the map
+it replaces, so the ecosystem keeps serving it at the same path, under the
+same cache keys and by the same name rules. The maps still work; the proxy
+warns for each one that holds an entry of its own, and refuses a name set
+in both with different values.
+---
+ docs/configuration.md                       |  62 ++++-
+ internal/cli/mirror_test.go                 |   2 +-
+ internal/config/config.go                   |  19 +-
+ internal/config/mirror.go                   |   1 +
+ internal/config/repositories.go             | 287 ++++++++++++++++++--
+ internal/config/repositories_test.go        | 180 +++++++++++-
+ internal/protocol/router.go                 |   6 +-
+ internal/server/mirror_versions.go          |   4 +-
+ internal/server/repositories_mirror_test.go |   4 +-
+ internal/server/repositories_test.go        |   6 +-
+ internal/server/repository_maps_test.go     |  66 +++++
+ internal/server/upstreams_ui.go             |  39 ++-
+ internal/server/upstreams_ui_test.go        |   8 +-
+ 13 files changed, 612 insertions(+), 72 deletions(-)
+ create mode 100644 internal/server/repository_maps_test.go
+
+diff --git a/docs/configuration.md b/docs/configuration.md
+index 70cf3e9..2246185 100644
+--- a/docs/configuration.md
++++ b/docs/configuration.md
+@@ -1562,20 +1562,54 @@ and fetched from its upstreams alone. For the `corp` repository above:
+ | Cargo registry | `sparse+https://your-proxy.example/repo/corp/cargo/` |
+ | pip index | `https://your-proxy.example/repo/corp/pypi/simple/` |
+ 
+-An entry takes the keys `upstream` itself takes for an ecosystem. So far
+-these are `cargo` with `cargo_download`, and `pypi` with `pypi_download`;
+-an entry sets both keys of an ecosystem, since the defaults point at the
+-public registry. Any other key stops the proxy at startup, and so does a
+-repository name with anything but lowercase letters, digits, hyphens and
+-underscores. `cargo_download` serves crates at `{name}/{name}-{version}.crate`,
+-as `static.crates.io` does. An ecosystem the entry doesn't configure isn't
+-served under its prefix, and one `disabled_ecosystems` turns off is turned off
+-there too.
+-
+-`upstream.repositories` is meant to become the one shape for named upstreams.
+-The maps that name upstreams today (`debian_repositories`,
+-`maven_repositories`, `apk`, `helm` and others) can move into it as entries
+-for their ecosystem, so new ones should not add another map.
++An entry takes the keys `upstream` itself takes for an ecosystem. For the
++ecosystems served at `/repo/{name}/` these are `cargo` with `cargo_download`,
++and `pypi` with `pypi_download`; an entry sets both keys of an ecosystem,
++since the defaults point at the public registry. Such an entry's name takes
++only lowercase letters, digits, hyphens and underscores. `cargo_download`
++serves crates at `{name}/{name}-{version}.crate`, as `static.crates.io` does.
++An ecosystem the entry doesn't configure isn't served under its prefix, and
++one `disabled_ecosystems` turns off is turned off there too.
++
++`upstream.repositories` is the one shape for named upstreams. The ecosystems
++that took a map of named upstreams before take an entry's key instead, and
++keep serving it where they served the map's entries, under the same cache
++keys:
++
++```yaml
++upstream:
++  repositories:
++    grails: { maven: "https://repo.grails.org/grails/restricted" }
++    security: { debian: "https://security.debian.org/debian-security" }
++    ghcr: { oci: "https://ghcr.io", oci_mirrors: ["ghcr.io"] }
++    github:
++      generic: "https://github.com"
++      generic_paths: ["*/*/releases/**"]
++      git: { url: "https://github.com", repos: ["git-pkgs/*"] }
++```
++
++| Key in an entry | Stands in for | Served at |
++|-----------------|---------------|-----------|
++| `apk` | `upstream.apk` | `/apk/{name}/` |
++| `arch` | `upstream.arch` | `/arch/{name}/` |
++| `debian` | `upstream.debian_repositories` | `/debian/{name}/` |
++| `freebsd` | `upstream.freebsd` | `/freebsd/{name}/` |
++| `generic`, `generic_artifacts`, `generic_paths` | `upstream.generic`, `upstream.generic_artifacts`, `upstream.generic_paths` | `/generic/{name}/` |
++| `git` (a URL or the object `upstream.git` takes) | `upstream.git` | `/git/{name}/` |
++| `helm` | `upstream.helm` | `/helm/{name}/` |
++| `maven` | `upstream.maven_repositories` | `/maven/{name}/` |
++| `oci`, `oci_mirrors` | `upstream.oci`, `upstream.oci_mirrors` | `/v2/upstream/{name}/` |
++
++Each of these checks an entry's name by its own rules, as it did in its map:
++a Maven name can't be the first segment of a group ID such as `org`, and a
++Debian name can't be one of the archive's own directories. `maven_routes`
++names the entries it routes to, which need a `maven` key. The old maps still
++work, and the proxy warns at startup for each one that holds an entry of its
++own. Setting the same name in a map and in `upstream.repositories` with
++different values stops the proxy at startup. A map the proxy fills with a
++default when it is empty, such as `upstream.apk`, counts entries from
++`upstream.repositories` too, so an `apk` key replaces the default
++`alpine` repository as an entry in `upstream.apk` does.
+ 
+ A repository's metadata and files are cached under its name and a hash of its
+ upstream URLs, so the same name and version in another registry never shares
+diff --git a/internal/cli/mirror_test.go b/internal/cli/mirror_test.go
+index b6c9e88..52dacf9 100644
+--- a/internal/cli/mirror_test.go
++++ b/internal/cli/mirror_test.go
+@@ -245,7 +245,7 @@ func TestCommandSourcesFollowTheMirror(t *testing.T) {
+ func TestCommandSourcesListFromTheRepository(t *testing.T) {
+ 	cfg := config.Default()
+ 	cfg.Upstream.Repositories = map[string]config.RepositoryUpstreams{
+-		"corp": {"pypi": "https://pypi.corp.example", "pypi_download": "https://files.corp.example"},
++		"corp": {URLs: map[string]string{"pypi": "https://pypi.corp.example", "pypi_download": "https://files.corp.example"}},
+ 	}
+ 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+ 	proxy, images := server.NewMirrorProxy(cfg, nil, nil, logger)
+diff --git a/internal/config/config.go b/internal/config/config.go
+index ae080b3..ada21e2 100644
+--- a/internal/config/config.go
++++ b/internal/config/config.go
+@@ -952,10 +952,14 @@ type UpstreamConfig struct {
+ 	// Example: {"security": "https://security.debian.org/debian-security"}.
+ 	DebianRepositories map[string]string `json:"debian_repositories" yaml:"debian_repositories"`
+ 
+-	// Repositories are named repositories, each served at /repo/{name}/ next
+-	// to the default upstreams. An entry takes the keys of upstream itself
+-	// for the ecosystems it serves; see RepositoryUpstreams.
++	// Repositories are named repositories. An entry takes the keys of
++	// upstream itself for the ecosystems served at /repo/{name}/, and stands
++	// in for its entries in the named maps of the others; see
++	// RepositoryUpstreams.
+ 	Repositories map[string]RepositoryUpstreams `json:"repositories" yaml:"repositories"`
++	// repositoriesApplied and standaloneMaps are set by applyRepositories.
++	repositoriesApplied bool
++	standaloneMaps      []string
+ 
+ 	// RPM is the upstream RPM repository base URL.
+ 	// Default: https://dl.fedoraproject.org/pub/fedora/linux
+@@ -1094,6 +1098,12 @@ func (u *UpstreamConfig) AuthForURL(url string) *AuthConfig {
+ 
+ // Validate checks upstream authentication URL scopes.
+ func (u *UpstreamConfig) Validate() error {
++	if err := u.validateRepositories(); err != nil {
++		return err
++	}
++	if err := u.applyRepositories(); err != nil {
++		return err
++	}
+ 	u.addGenericDefaults()
+ 	if err := u.validateAuth(); err != nil {
+ 		return err
+@@ -1170,9 +1180,6 @@ func (u *UpstreamConfig) Validate() error {
+ 			)
+ 		}
+ 	}
+-	if err := u.validateRepositories(); err != nil {
+-		return err
+-	}
+ 	return validateRPMRepositoryPaths(u.RPMRepositoryPaths)
+ }
+ 
+diff --git a/internal/config/mirror.go b/internal/config/mirror.go
+index dd14787..0fe3f6b 100644
+--- a/internal/config/mirror.go
++++ b/internal/config/mirror.go
+@@ -147,6 +147,7 @@ func (c *Config) Warnings() []string {
+ 	if c.Mirror.Refresh != nil && !c.CacheMetadata {
+ 		warnings = append(warnings, "mirror.refresh without cache_metadata does not refresh Debian, Alpine or RPM packages: their indexes are found through the metadata cache")
+ 	}
++	warnings = append(warnings, c.Upstream.repositoryWarnings()...)
+ 	for _, scope := range c.Upstream.authWithoutCredentials() {
+ 		warnings = append(warnings, fmt.Sprintf("upstream.auth %q has nothing to send, so requests under it go out without credentials: its token, username, header name or header value is empty, after expanding ${VAR} references", scope))
+ 	}
+diff --git a/internal/config/repositories.go b/internal/config/repositories.go
+index 3556ec7..ab28202 100644
+--- a/internal/config/repositories.go
++++ b/internal/config/repositories.go
+@@ -1,66 +1,309 @@
+ package config
+ 
+ import (
++	"encoding/json"
+ 	"fmt"
++	"iter"
+ 	"maps"
++	"reflect"
+ 	"regexp"
+ 	"slices"
+ 	"strings"
++
++	"gopkg.in/yaml.v3"
+ )
+ 
+ // RepositoryUpstreams are the upstreams of a named repository in
+-// upstream.repositories, by the key upstream itself takes for them, such as
+-// cargo and cargo_download.
+-type RepositoryUpstreams map[string]string
++// upstream.repositories. Each key is the one upstream itself takes for the
++// ecosystem, such as cargo and cargo_download, or names the map of upstream
++// it stands in for, such as maven for upstream.maven_repositories.
++type RepositoryUpstreams struct {
++	// URLs are the upstream URLs by key.
++	URLs map[string]string
++	// OCIMirrors, GenericArtifacts, GenericPaths and Git are the
++	// repository's upstream.oci_mirrors, upstream.generic_artifacts,
++	// upstream.generic_paths and upstream.git entries.
++	OCIMirrors       []string
++	GenericArtifacts []string
++	GenericPaths     []string
++	Git              *GitUpstream
++}
+ 
+-// RepositoryEcosystem is an ecosystem a named repository can serve: the key
+-// of its metadata upstream, and of its download upstream.
++// RepositoryEcosystem is an ecosystem a named repository serves at
++// /repo/{name}/: the key of its metadata upstream, and of its download
++// upstream.
+ type RepositoryEcosystem struct {
+ 	Key, DownloadKey string
+ }
+ 
+-// RepositoryEcosystems are the ecosystems upstream.repositories serves. A
+-// repository names both upstreams of an ecosystem: the defaults point at the
+-// public registry, which a named repository is there to stand beside.
++// RepositoryEcosystems are the ecosystems upstream.repositories serves at
++// /repo/{name}/. A repository names both upstreams of an ecosystem: the
++// defaults point at the public registry, which a named repository is there
++// to stand beside.
+ var RepositoryEcosystems = []RepositoryEcosystem{
+ 	{Key: "cargo", DownloadKey: "cargo_download"},
+ 	{Key: "pypi", DownloadKey: "pypi_download"},
+ }
+ 
+-// repositoryName is what a repository name can be. It is a path segment
+-// under /repo/ and part of cache keys, so it is kept plain.
++// repositoryMap is a named map of upstream that an entry's key stands in
++// for. Its ecosystem serves the entry where it serves the map's, and checks
++// the name by the map's rules.
++type repositoryMap struct {
++	key, field string
++	urls       func(*UpstreamConfig) *map[string]string
++}
++
++var repositoryMaps = []repositoryMap{
++	{"apk", "upstream.apk", func(u *UpstreamConfig) *map[string]string { return &u.APK }},
++	{"arch", "upstream.arch", func(u *UpstreamConfig) *map[string]string { return &u.Arch }},
++	{"debian", "upstream.debian_repositories", func(u *UpstreamConfig) *map[string]string { return &u.DebianRepositories }},
++	{"freebsd", "upstream.freebsd", func(u *UpstreamConfig) *map[string]string { return &u.FreeBSD }},
++	{"generic", "upstream.generic", func(u *UpstreamConfig) *map[string]string { return &u.Generic }},
++	{"helm", "upstream.helm", func(u *UpstreamConfig) *map[string]string { return &u.Helm }},
++	{"maven", "upstream.maven_repositories", func(u *UpstreamConfig) *map[string]string { return &u.MavenRepositories }},
++	{"oci", "upstream.oci", func(u *UpstreamConfig) *map[string]string { return &u.OCI }},
++}
++
++// repositoryList is a key of an entry that takes a list, and the map of
++// upstream it stands in for.
++type repositoryList struct {
++	key, field string
++	list       func(*RepositoryUpstreams) *[]string
++	lists      func(*UpstreamConfig) *map[string][]string
++}
++
++var repositoryLists = []repositoryList{
++	{"generic_artifacts", "upstream.generic_artifacts",
++		func(r *RepositoryUpstreams) *[]string { return &r.GenericArtifacts },
++		func(u *UpstreamConfig) *map[string][]string { return &u.GenericArtifacts }},
++	{"generic_paths", "upstream.generic_paths",
++		func(r *RepositoryUpstreams) *[]string { return &r.GenericPaths },
++		func(u *UpstreamConfig) *map[string][]string { return &u.GenericPaths }},
++	{"oci_mirrors", "upstream.oci_mirrors",
++		func(r *RepositoryUpstreams) *[]string { return &r.OCIMirrors },
++		func(u *UpstreamConfig) *map[string][]string { return &u.OCIMirrors }},
++}
++
++// repositoryGitKey is the key that stands in for upstream.git.
++const repositoryGitKey = "git"
++
++// repositoryName is what the name of a repository served at /repo/{name}/
++// can be. It is a path segment there and part of cache keys, so it is kept
++// plain.
+ var repositoryName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
+ 
++// UnmarshalYAML reads a list for the list keys, a URL or an object for git,
++// and a URL for every other key.
++func (r *RepositoryUpstreams) UnmarshalYAML(node *yaml.Node) error {
++	var raw map[string]yaml.Node
++	if err := node.Decode(&raw); err != nil {
++		return err
++	}
++	return readRepository(r, raw, func(value yaml.Node, into any) error { return value.Decode(into) })
++}
++
++// UnmarshalJSON reads an entry as UnmarshalYAML does.
++func (r *RepositoryUpstreams) UnmarshalJSON(data []byte) error {
++	var raw map[string]json.RawMessage
++	if err := json.Unmarshal(data, &raw); err != nil {
++		return err
++	}
++	return readRepository(r, raw, func(value json.RawMessage, into any) error {
++		if git, ok := into.(*GitUpstream); ok && strings.HasPrefix(string(value), `"`) {
++			return json.Unmarshal(value, &git.URL)
++		}
++		return json.Unmarshal(value, into)
++	})
++}
++
++func readRepository[V any](r *RepositoryUpstreams, raw map[string]V, decode func(V, any) error) error {
++	*r = RepositoryUpstreams{}
++	for _, key := range slices.Sorted(maps.Keys(raw)) {
++		var err error
++		if l, ok := findRepositoryList(key); ok {
++			err = decode(raw[key], l.list(r))
++		} else if key == repositoryGitKey {
++			r.Git = &GitUpstream{}
++			err = decode(raw[key], r.Git)
++		} else {
++			var value string
++			if err = decode(raw[key], &value); err == nil {
++				if r.URLs == nil {
++					r.URLs = make(map[string]string)
++				}
++				r.URLs[key] = value
++			}
++		}
++		if err != nil {
++			return fmt.Errorf("%s: %w", key, err)
++		}
++	}
++	return nil
++}
++
++func findRepositoryList(key string) (repositoryList, bool) {
++	i := slices.IndexFunc(repositoryLists, func(l repositoryList) bool { return l.key == key })
++	if i < 0 {
++		return repositoryList{}, false
++	}
++	return repositoryLists[i], true
++}
++
++// MarshalJSON writes the entry with the keys it is read with.
++func (r RepositoryUpstreams) MarshalJSON() ([]byte, error) {
++	out := make(map[string]any, len(r.URLs))
++	for key, value := range r.URLs {
++		out[key] = value
++	}
++	for _, l := range repositoryLists {
++		if list := *l.list(&r); list != nil {
++			out[l.key] = list
++		}
++	}
++	if r.Git != nil {
++		out[repositoryGitKey] = r.Git
++	}
++	return json.Marshal(out)
++}
++
++// Has reports whether the entry sets key.
++func (r RepositoryUpstreams) Has(key string) bool {
++	if _, ok := r.URLs[key]; ok {
++		return true
++	}
++	if l, ok := findRepositoryList(key); ok {
++		return *l.list(&r) != nil
++	}
++	return key == repositoryGitKey && r.Git != nil
++}
++
++// applyRepositories adds the entries of upstream.repositories to the maps
++// their keys stand in for, which the ecosystems are served from. The first
++// call notes the maps that hold entries of their own, for Warnings.
++func (u *UpstreamConfig) applyRepositories() error {
++	if !u.repositoriesApplied {
++		u.repositoriesApplied = true
++		u.standaloneMaps = u.mapsBesideRepositories()
++	}
++	for _, name := range slices.Sorted(maps.Keys(u.Repositories)) {
++		repo := u.Repositories[name]
++		for _, m := range repositoryMaps {
++			if value, ok := repo.URLs[m.key]; ok {
++				if err := addRepositoryEntry(m.urls(u), m.field, name, m.key, value); err != nil {
++					return err
++				}
++			}
++		}
++		for _, l := range repositoryLists {
++			if list := *l.list(&repo); list != nil {
++				if err := addRepositoryEntry(l.lists(u), l.field, name, l.key, list); err != nil {
++					return err
++				}
++			}
++		}
++		if repo.Git != nil {
++			if err := addRepositoryEntry(&u.Git, "upstream.git", name, repositoryGitKey, *repo.Git); err != nil {
++				return err
++			}
++		}
++	}
++	return nil
++}
++
++// addRepositoryEntry sets the map's entry name to value; an equal entry is
++// one an earlier call added.
++func addRepositoryEntry[V any](entries *map[string]V, field, name, key string, value V) error {
++	if *entries == nil {
++		*entries = make(map[string]V)
++	}
++	if existing, ok := (*entries)[name]; ok && !reflect.DeepEqual(existing, value) {
++		return fmt.Errorf("%s.%s and upstream.repositories.%s.%s are both set: keep the second", field, name, name, key)
++	}
++	(*entries)[name] = value
++	return nil
++}
++
++// mapsBesideRepositories returns the maps holding an entry that
++// upstream.repositories doesn't.
++func (u *UpstreamConfig) mapsBesideRepositories() []string {
++	var fields []string
++	for _, m := range repositoryMaps {
++		if u.holdsOwnEntry(maps.Keys(*m.urls(u)), m.key) {
++			fields = append(fields, m.field)
++		}
++	}
++	for _, l := range repositoryLists {
++		if u.holdsOwnEntry(maps.Keys(*l.lists(u)), l.key) {
++			fields = append(fields, l.field)
++		}
++	}
++	if u.holdsOwnEntry(maps.Keys(u.Git), repositoryGitKey) {
++		fields = append(fields, "upstream.git")
++	}
++	return fields
++}
++
++func (u *UpstreamConfig) holdsOwnEntry(names iter.Seq[string], key string) bool {
++	for name := range names {
++		if !u.Repositories[name].Has(key) {
++			return true
++		}
++	}
++	return false
++}
++
++// repositoryWarnings returns a warning for each map whose entries can move
++// into upstream.repositories.
++func (u *UpstreamConfig) repositoryWarnings() []string {
++	var warnings []string
++	for _, field := range u.standaloneMaps {
++		key := strings.TrimPrefix(field, "upstream.")
++		for _, m := range repositoryMaps {
++			if m.field == field {
++				key = m.key
++			}
++		}
++		warnings = append(warnings, fmt.Sprintf("%s can move into upstream.repositories: give each entry as upstream.repositories.{name}.%s", field, key))
++	}
++	return warnings
++}
++
+ func (u *UpstreamConfig) validateRepositories() error {
+-	known := map[string]bool{}
+-	var keys []string
++	known := map[string]bool{repositoryGitKey: true}
+ 	for _, eco := range RepositoryEcosystems {
+ 		known[eco.Key], known[eco.DownloadKey] = true, true
+-		keys = append(keys, eco.Key, eco.DownloadKey)
++	}
++	for _, m := range repositoryMaps {
++		known[m.key] = true
++	}
++	for _, l := range repositoryLists {
++		known[l.key] = true
+ 	}
+ 	for _, name := range slices.Sorted(maps.Keys(u.Repositories)) {
+ 		repo := u.Repositories[name]
+ 		field := "upstream.repositories." + name
+-		if !repositoryName.MatchString(name) {
+-			return fmt.Errorf("invalid upstream.repositories name %q: use lowercase letters, digits, hyphens or underscores", name)
+-		}
+-		if len(repo) == 0 {
++		if len(repo.URLs) == 0 && repo.Git == nil && repo.OCIMirrors == nil && repo.GenericArtifacts == nil && repo.GenericPaths == nil {
+ 			return fmt.Errorf("%s names no upstream", field)
+ 		}
+-		for _, key := range slices.Sorted(maps.Keys(repo)) {
++		for _, key := range slices.Sorted(maps.Keys(repo.URLs)) {
+ 			if !known[key] {
+-				return fmt.Errorf("%s.%s: named repositories serve only %s so far", field, key, strings.Join(keys, ", "))
++				return fmt.Errorf("%s.%s: unknown key, use one of %s", field, key, strings.Join(slices.Sorted(maps.Keys(known)), ", "))
+ 			}
+-			if err := validateAbsoluteURL(field+"."+key, repo[key]); err != nil {
++			if err := validateAbsoluteURL(field+"."+key, repo.URLs[key]); err != nil {
+ 				return err
+ 			}
+ 		}
++		servedAtRepo := false
+ 		for _, eco := range RepositoryEcosystems {
+-			_, hasIndex := repo[eco.Key]
+-			_, hasDownload := repo[eco.DownloadKey]
++			_, hasIndex := repo.URLs[eco.Key]
++			_, hasDownload := repo.URLs[eco.DownloadKey]
+ 			if hasIndex != hasDownload {
+ 				return fmt.Errorf("%s: set both %s and %s", field, eco.Key, eco.DownloadKey)
+ 			}
++			servedAtRepo = servedAtRepo || hasIndex
++		}
++		if servedAtRepo && !repositoryName.MatchString(name) {
++			return fmt.Errorf("invalid upstream.repositories name %q: an entry served at /repo/{name}/ takes lowercase letters, digits, hyphens or underscores", name)
+ 		}
+ 	}
+ 	return nil
+diff --git a/internal/config/repositories_test.go b/internal/config/repositories_test.go
+index 0d2b2fe..34b2b10 100644
+--- a/internal/config/repositories_test.go
++++ b/internal/config/repositories_test.go
+@@ -3,6 +3,8 @@ package config
+ import (
+ 	"os"
+ 	"path/filepath"
++	"reflect"
++	"slices"
+ 	"strings"
+ 	"testing"
+ )
+@@ -31,10 +33,10 @@ func TestLoadRepositories(t *testing.T) {
+ 		t.Fatal(err)
+ 	}
+ 	corp := cfg.Upstream.Repositories["corp"]
+-	if corp["cargo"] != "https://cargo.example.com/index" || corp["pypi_download"] != "https://files.example.com" {
++	if corp.URLs["cargo"] != "https://cargo.example.com/index" || corp.URLs["pypi_download"] != "https://files.example.com" {
+ 		t.Fatalf("corp = %v", corp)
+ 	}
+-	if len(cfg.Upstream.Repositories["mirror_2"]) != 2 {
++	if len(cfg.Upstream.Repositories["mirror_2"].URLs) != 2 {
+ 		t.Fatalf("mirror_2 = %v", cfg.Upstream.Repositories["mirror_2"])
+ 	}
+ }
+@@ -66,3 +68,177 @@ func TestLoadRejectsInvalidRepositories(t *testing.T) {
+ 		})
+ 	}
+ }
++
++func loadRepositoriesConfig(t *testing.T, name, data string) (*Config, error) {
++	t.Helper()
++	filename := filepath.Join(t.TempDir(), name)
++	if err := os.WriteFile(filename, []byte(data), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	cfg, err := Load(filename)
++	if err != nil {
++		return nil, err
++	}
++	return cfg, cfg.Validate()
++}
++
++// The keys of an entry stand in for the entry's name in the named maps,
++// which their ecosystems keep serving from.
++func TestRepositoriesStandInForNamedMaps(t *testing.T) {
++	const yamlConfig = `upstream:
++  repositories:
++    alpine: {apk: https://apk.example.com/alpine}
++    grails: {maven: https://repo.grails.org/grails/restricted}
++    security: {debian: https://security.debian.org/debian-security}
++    charts: {helm: https://charts.example.com}
++    archlinux: {arch: https://arch.example.com}
++    freebsd: {freebsd: https://pkg.example.com}
++    ghcr:
++      oci: https://ghcr.io
++      oci_mirrors: [ghcr.io]
++    github:
++      generic: https://github.com
++      generic_paths: ["*/*/releases/**"]
++      generic_artifacts: ["(?P<name>tool)/(?P<version>[^/]+)/(?P<file>[^/]+)"]
++      git: {url: https://github.com, repos: [git-pkgs/*]}
++    gitlab: {git: https://gitlab.com}
++`
++	const jsonConfig = `{"upstream": {"repositories": {
++  "alpine": {"apk": "https://apk.example.com/alpine"},
++  "grails": {"maven": "https://repo.grails.org/grails/restricted"},
++  "security": {"debian": "https://security.debian.org/debian-security"},
++  "charts": {"helm": "https://charts.example.com"},
++  "archlinux": {"arch": "https://arch.example.com"},
++  "freebsd": {"freebsd": "https://pkg.example.com"},
++  "ghcr": {"oci": "https://ghcr.io", "oci_mirrors": ["ghcr.io"]},
++  "github": {"generic": "https://github.com", "generic_paths": ["*/*/releases/**"],
++    "generic_artifacts": ["(?P<name>tool)/(?P<version>[^/]+)/(?P<file>[^/]+)"],
++    "git": {"url": "https://github.com", "repos": ["git-pkgs/*"]}},
++  "gitlab": {"git": "https://gitlab.com"}
++}}}`
++	for _, tc := range []struct{ name, data string }{{"config.yaml", yamlConfig}, {"config.json", jsonConfig}} {
++		t.Run(tc.name, func(t *testing.T) {
++			cfg, err := loadRepositoriesConfig(t, tc.name, tc.data)
++			if err != nil {
++				t.Fatal(err)
++			}
++			// A second Validate, as a reload does, finds the entries it added.
++			if err := cfg.Validate(); err != nil {
++				t.Fatalf("second Validate: %v", err)
++			}
++			u := cfg.Upstream
++			for field, got := range map[string]string{
++				"apk":                 u.APK["alpine"],
++				"maven_repositories":  u.MavenRepositories["grails"],
++				"debian_repositories": u.DebianRepositories["security"],
++				"helm":                u.Helm["charts"],
++				"arch":                u.Arch["archlinux"],
++				"freebsd":             u.FreeBSD["freebsd"],
++				"oci":                 u.OCI["ghcr"],
++				"generic":             u.Generic["github"],
++				"git github":          u.Git["github"].URL,
++				"git gitlab":          u.Git["gitlab"].URL,
++			} {
++				if got == "" {
++					t.Errorf("upstream.%s doesn't hold the entry", field)
++				}
++			}
++			if !slices.Equal(u.OCIMirrors["ghcr"], []string{"ghcr.io"}) || !slices.Equal(u.GenericPaths["github"], []string{"*/*/releases/**"}) ||
++				len(u.GenericArtifacts["github"]) != 1 || !slices.Equal(u.Git["github"].Repos, []string{"git-pkgs/*"}) {
++				t.Errorf("list keys not added: oci_mirrors %v, generic_paths %v, generic_artifacts %v, git repos %v",
++					u.OCIMirrors, u.GenericPaths, u.GenericArtifacts, u.Git["github"].Repos)
++			}
++			if warnings := cfg.Warnings(); slices.ContainsFunc(warnings, func(w string) bool { return strings.Contains(w, "upstream.repositories") }) {
++				t.Errorf("warnings = %v, want none about upstream.repositories", warnings)
++			}
++		})
++	}
++}
++
++func TestRepositoriesJSONRoundTrip(t *testing.T) {
++	in := RepositoryUpstreams{
++		URLs:         map[string]string{"oci": "https://ghcr.io"},
++		OCIMirrors:   []string{"ghcr.io"},
++		GenericPaths: []string{"a/**"},
++		Git:          &GitUpstream{URL: "https://github.com", Offline: true},
++	}
++	data, err := in.MarshalJSON()
++	if err != nil {
++		t.Fatal(err)
++	}
++	var out RepositoryUpstreams
++	if err := out.UnmarshalJSON(data); err != nil {
++		t.Fatal(err)
++	}
++	if !reflect.DeepEqual(in, out) {
++		t.Errorf("round trip through %s = %+v, want %+v", data, out, in)
++	}
++}
++
++func TestRepositoriesConflictWithNamedMaps(t *testing.T) {
++	_, err := loadRepositoriesConfig(t, "config.yaml", `upstream:
++  maven_repositories: {grails: https://old.example.com/maven}
++  repositories:
++    grails: {maven: https://repo.grails.org/grails/restricted}
++`)
++	if err == nil || !strings.Contains(err.Error(), "upstream.maven_repositories.grails and upstream.repositories.grails.maven are both set") {
++		t.Fatalf("Validate error = %v, want both set", err)
++	}
++	if _, err := loadRepositoriesConfig(t, "config.yaml", `upstream:
++  maven_repositories: {grails: https://repo.grails.org/grails/restricted}
++  repositories:
++    grails: {maven: https://repo.grails.org/grails/restricted}
++`); err != nil {
++		t.Fatalf("the same entry in both: %v", err)
++	}
++}
++
++func TestNamedMapsWarnUntilTheyMove(t *testing.T) {
++	cfg, err := loadRepositoriesConfig(t, "config.yaml", `upstream:
++  generic_defaults: true
++  maven_repositories: {grails: https://repo.grails.org/grails/restricted}
++  oci: {ghcr: https://ghcr.io}
++  oci_mirrors: {ghcr: [ghcr.io]}
++  repositories:
++    quay: {oci: https://quay.io}
++`)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var got []string
++	for _, w := range cfg.Warnings() {
++		if strings.Contains(w, "can move into upstream.repositories") {
++			got = append(got, w)
++		}
++	}
++	want := []string{
++		"upstream.maven_repositories can move into upstream.repositories: give each entry as upstream.repositories.{name}.maven",
++		"upstream.oci can move into upstream.repositories: give each entry as upstream.repositories.{name}.oci",
++		"upstream.oci_mirrors can move into upstream.repositories: give each entry as upstream.repositories.{name}.oci_mirrors",
++	}
++	if !slices.Equal(got, want) {
++		t.Errorf("warnings = %q\nwant %q", got, want)
++	}
++}
++
++// Each ecosystem checks the names of its entries by its own rules; the
++// plain /repo/{name}/ rule holds only where an entry is served there.
++func TestRepositoryNamesFollowTheirEcosystem(t *testing.T) {
++	for _, tc := range []struct{ name, repository, want string }{
++		{"maven name with dots and capitals", `Grails.Plugins: {maven: https://repo.grails.org/grails/plugins}`, ""},
++		{"maven name of a group root", `org: {maven: https://repo.example.com/maven}`, "org"},
++		{"capitals served at /repo/", `Corp: {pypi: https://p.example.com, pypi_download: https://f.example.com}`, "served at /repo/{name}/"},
++		{"debian reserved name", `dists: {debian: https://deb.example.com}`, "reserved"},
++		{"oci_mirrors without oci", `ghcr: {oci_mirrors: [ghcr.io]}`, "oci_mirrors"},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			_, err := loadRepositoriesConfig(t, "config.yaml", "upstream:\n  repositories:\n    "+tc.repository+"\n")
++			if tc.want == "" && err != nil {
++				t.Fatalf("Validate error = %v", err)
++			}
++			if tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
++				t.Fatalf("Validate error = %v, want %q", err, tc.want)
++			}
++		})
++	}
++}
+diff --git a/internal/protocol/router.go b/internal/protocol/router.go
+index 51670be..5571d86 100644
+--- a/internal/protocol/router.go
++++ b/internal/protocol/router.go
+@@ -178,11 +178,11 @@ func MountOSV(r chi.Router, osv *handler.OSVHandler) {
+ // config.RepositoryEcosystems.
+ var repositoryRegistries = map[string]func(proxy *handler.Proxy, baseURL, name string, repo config.RepositoryUpstreams) http.Handler{
+ 	"cargo": func(proxy *handler.Proxy, baseURL, name string, repo config.RepositoryUpstreams) http.Handler {
+-		return handler.NewCargoHandler(proxy, baseURL, repo["cargo"], repo["cargo_download"]).
++		return handler.NewCargoHandler(proxy, baseURL, repo.URLs["cargo"], repo.URLs["cargo_download"]).
+ 			ForRepository(name).Routes()
+ 	},
+ 	"pypi": func(proxy *handler.Proxy, baseURL, name string, repo config.RepositoryUpstreams) http.Handler {
+-		return handler.NewPyPIHandlerWithUpstreams(proxy, baseURL, repo["pypi"], repo["pypi_download"]).
++		return handler.NewPyPIHandlerWithUpstreams(proxy, baseURL, repo.URLs["pypi"], repo.URLs["pypi_download"]).
+ 			ForRepository(name).Routes()
+ 	},
+ }
+@@ -194,7 +194,7 @@ func MountRepository(r chi.Router, proxy *handler.Proxy, cfg *config.Config, nam
+ 	r = r.With(sandboxUpstreamContent, rejectQueryInPath, rejectDoubleEscapedPath, rejectDotSegments)
+ 	for _, reg := range registries {
+ 		build, ok := repositoryRegistries[reg.key]
+-		if _, named := repo[reg.key]; !ok || !named {
++		if _, named := repo.URLs[reg.key]; !ok || !named {
+ 			continue
+ 		}
+ 		if cfg.EcosystemDisabled(reg.key) {
+diff --git a/internal/server/mirror_versions.go b/internal/server/mirror_versions.go
+index 47525ac..e63bed5 100644
+--- a/internal/server/mirror_versions.go
++++ b/internal/server/mirror_versions.go
+@@ -62,7 +62,7 @@ func UseMirrorUpstreams(m *mirror.Mirror, upstream config.UpstreamConfig, client
+ func mirrorRepositories(repositories map[string]config.RepositoryUpstreams, client *http.Client) map[string]mirror.Repository {
+ 	mirrored := make(map[string]mirror.Repository)
+ 	for name, repo := range repositories {
+-		index, ok := repo["pypi"]
++		index, ok := repo.URLs["pypi"]
+ 		if !ok {
+ 			continue
+ 		}
+@@ -73,7 +73,7 @@ func mirrorRepositories(repositories map[string]config.RepositoryUpstreams, clie
+ 				URL:    func(string, string) (string, error) { return index, nil },
+ 			},
+ 			Filename: func(filename string) string {
+-				return handler.PyPIRepositoryFilename(name, repo["pypi"], repo["pypi_download"], filename)
++				return handler.PyPIRepositoryFilename(name, repo.URLs["pypi"], repo.URLs["pypi_download"], filename)
+ 			},
+ 		}
+ 	}
+diff --git a/internal/server/repositories_mirror_test.go b/internal/server/repositories_mirror_test.go
+index c7c681a..3a5743a 100644
+--- a/internal/server/repositories_mirror_test.go
++++ b/internal/server/repositories_mirror_test.go
+@@ -79,8 +79,8 @@ func TestMirrorAPIFromNamedRepository(t *testing.T) {
+ 	cfg.Upstream.PyPI = public.URL + "/pypi"
+ 	cfg.Upstream.PyPIDownload = public.URL + "/files"
+ 	cfg.Upstream.Repositories = map[string]config.RepositoryUpstreams{
+-		"corp":        {"pypi": corp.URL + "/pypi", "pypi_download": corp.URL + "/files"},
+-		"crates-only": {"cargo": corp.URL + "/cargo", "cargo_download": corp.URL + "/crates"},
++		"corp":        {URLs: map[string]string{"pypi": corp.URL + "/pypi", "pypi_download": corp.URL + "/files"}},
++		"crates-only": {URLs: map[string]string{"cargo": corp.URL + "/cargo", "cargo_download": corp.URL + "/crates"}},
+ 	}
+ 	if err := cfg.Validate(); err != nil {
+ 		t.Fatal(err)
+diff --git a/internal/server/repositories_test.go b/internal/server/repositories_test.go
+index d65fabd..a6f5eea 100644
+--- a/internal/server/repositories_test.go
++++ b/internal/server/repositories_test.go
+@@ -70,11 +70,11 @@ func runNamedRepositories(t *testing.T, driver string) {
+ 	cfg.Upstream.PyPI = public.URL + "/pypi"
+ 	cfg.Upstream.PyPIDownload = public.URL + "/files"
+ 	cfg.Upstream.Repositories = map[string]config.RepositoryUpstreams{
+-		"corp": {
++		"corp": {URLs: map[string]string{
+ 			"cargo": corp.URL + "/cargo", "cargo_download": corp.URL + "/crates",
+ 			"pypi": corp.URL + "/pypi", "pypi_download": corp.URL + "/files",
+-		},
+-		"crates-only": {"cargo": corp.URL + "/cargo", "cargo_download": corp.URL + "/crates"},
++		}},
++		"crates-only": {URLs: map[string]string{"cargo": corp.URL + "/cargo", "cargo_download": corp.URL + "/crates"}},
+ 	}
+ 	cfg.Cooldown = config.CooldownConfig{Profiles: map[string]config.CooldownConfig{"3d": {Default: "3d"}}}
+ 	cfg.CacheDelete = true
+diff --git a/internal/server/repository_maps_test.go b/internal/server/repository_maps_test.go
+new file mode 100644
+index 0000000..0f5ca0d
+--- /dev/null
++++ b/internal/server/repository_maps_test.go
+@@ -0,0 +1,66 @@
++package server
++
++import (
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"github.com/git-pkgs/proxy/internal/config"
++)
++
++// An upstream.repositories entry for an ecosystem with a named map is
++// served where the map's entries are, and the upstreams page lists it
++// under its key in the entry.
++func TestRepositoryEntryServedAsNamedMapEntry(t *testing.T) {
++	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		_, _ = io.WriteString(w, "served "+r.URL.Path)
++	}))
++	t.Cleanup(upstream.Close)
++	cfg, _ := startGitTestServer(t, func(cfg *config.Config) {
++		cfg.Upstream.Repositories = map[string]config.RepositoryUpstreams{
++			"tools": {URLs: map[string]string{"generic": upstream.URL}, GenericPaths: []string{"releases/**"}},
++		}
++	})
++
++	if status, body := request(t, http.MethodGet, cfg.BaseURL+"/generic/tools/releases/v1/notes.txt", "", nil); status != http.StatusOK || body != "served /releases/v1/notes.txt" {
++		t.Errorf("listed path: status %d, body %q", status, body)
++	}
++	if status, _ := request(t, http.MethodGet, cfg.BaseURL+"/generic/tools/admin", "", nil); status != http.StatusNotFound {
++		t.Errorf("path outside generic_paths: status %d, want 404", status)
++	}
++	status, body := request(t, http.MethodGet, cfg.BaseURL+"/ui/upstreams", "", nil)
++	if status != http.StatusOK || !strings.Contains(body, "upstream.repositories.tools.generic") || strings.Contains(body, "upstream.generic · tools") {
++		t.Errorf("upstreams page doesn't list the entry under upstream.repositories.tools.generic: status %d", status)
++	}
++}
++
++func TestUpstreamEcosystemsListRepositoryEntriesUnderTheirKey(t *testing.T) {
++	u := config.Default().Upstream
++	u.MavenRepositories = map[string]string{"legacy": "https://legacy.example.com/maven"}
++	u.Repositories = map[string]config.RepositoryUpstreams{
++		"grails": {URLs: map[string]string{"maven": "https://repo.grails.org/grails/restricted"}},
++	}
++	if err := u.Validate(); err != nil {
++		t.Fatal(err)
++	}
++	var settings []string
++	for _, e := range upstreamEcosystems("http://proxy.test", &u) {
++		if e.Key != "maven" {
++			continue
++		}
++		for _, row := range e.Upstreams {
++			if strings.HasPrefix(row.Path, "http://proxy.test/maven/") && row.Path != "http://proxy.test/maven/" {
++				settings = append(settings, row.Setting+" "+row.Name+" "+row.Path)
++			}
++		}
++	}
++	want := []string{
++		"upstream.repositories.grails.maven  http://proxy.test/maven/grails/",
++		"upstream.maven_repositories legacy http://proxy.test/maven/legacy/",
++	}
++	if strings.Join(settings, "\n") != strings.Join(want, "\n") {
++		t.Errorf("maven rows:\n%s\nwant\n%s", strings.Join(settings, "\n"), strings.Join(want, "\n"))
++	}
++}
+diff --git a/internal/server/upstreams_ui.go b/internal/server/upstreams_ui.go
+index 9477b1b..aaac2fc 100644
+--- a/internal/server/upstreams_ui.go
++++ b/internal/server/upstreams_ui.go
+@@ -114,6 +114,10 @@ type upstreamSetting struct {
+ 	// count, when set, replaces the entries with one row naming how
+ 	// many there are.
+ 	count int
++	// An entry that the repositories entry of its name sets with repoKey
++	// is listed under that key.
++	repoKey      string
++	repositories map[string]config.RepositoryUpstreams
+ }
+ 
+ // upstreamEcosystems lists the upstreams u configures, per ecosystem.
+@@ -130,18 +134,23 @@ func upstreamEcosystems(baseURL string, u *config.UpstreamConfig) []UpstreamEcos
+ 		var settings []upstreamSetting
+ 		for _, name := range slices.Sorted(maps.Keys(u.Repositories)) {
+ 			repo := u.Repositories[name]
+-			if repo[eco.Key] == "" {
++			if repo.URLs[eco.Key] == "" {
+ 				continue
+ 			}
+ 			path := "/repo/" + name + "/" + key + "/"
+ 			field := "upstream.repositories." + name + "."
+-			settings = append(settings, single(field+eco.Key, path, repo[eco.Key]), single(field+eco.DownloadKey, path, repo[eco.DownloadKey]))
++			settings = append(settings, single(field+eco.Key, path, repo.URLs[eco.Key]), single(field+eco.DownloadKey, path, repo.URLs[eco.DownloadKey]))
+ 		}
+ 		return settings
+ 	}
+ 	named := func(key, path string, m map[string]string) upstreamSetting {
+ 		return upstreamSetting{key: key, path: path, named: m}
+ 	}
++	// entries is a map that upstream.repositories entries can stand in for
++	// with repoKey.
++	entries := func(key, path, repoKey string, m map[string]string) upstreamSetting {
++		return upstreamSetting{key: key, path: path, named: m, repoKey: repoKey, repositories: u.Repositories}
++	}
+ 	// The page has no auth, and Maven route prefixes name internal
+ 	// packages: show only how many there are, like cooldown overrides.
+ 	counted := func(key, path string, n int) upstreamSetting {
+@@ -164,7 +173,7 @@ func upstreamEcosystems(baseURL string, u *config.UpstreamConfig) []UpstreamEcos
+ 		{"PyPI", "pypi", append([]upstreamSetting{single("upstream.pypi", "/pypi/", u.PyPI), single("upstream.pypi_download", "/pypi/", u.PyPIDownload)}, repositories("pypi")...)},
+ 		{"Maven", "maven", []upstreamSetting{
+ 			single("upstream.maven", "/maven/", u.Maven),
+-			named("upstream.maven_repositories", "/maven/{name}/", u.MavenRepositories),
++			entries("upstream.maven_repositories", "/maven/{name}/", "maven", u.MavenRepositories),
+ 			counted("upstream.maven_routes", "/maven/", len(u.MavenRoutes)),
+ 			single("upstream.gradle_plugin_portal", "/maven/", u.GradlePluginPortal),
+ 		}},
+@@ -186,16 +195,16 @@ func upstreamEcosystems(baseURL string, u *config.UpstreamConfig) []UpstreamEcos
+ 			// handler.RegisterHomebrewArtifacts).
+ 			single("upstream.homebrew_artifact", "/v2/homebrew/core/", u.HomebrewArtifact),
+ 		}},
+-		{"OCI", "oci", []upstreamSetting{single("upstream.oci_default", "/v2/", u.OCIDefault), named("upstream.oci", "/v2/upstream/{name}/", u.OCI)}},
+-		{"Helm", "helm", []upstreamSetting{named("upstream.helm", "/helm/{name}/", u.Helm)}},
+-		{"Alpine", "alpine", []upstreamSetting{named("upstream.apk", "/apk/{name}/", handler.APKRepositories(u.APK))}},
+-		{"Arch Linux", "arch", []upstreamSetting{named("upstream.arch", "/arch/{name}/", handler.ArchRepositories(u.Arch))}},
+-		{"FreeBSD", "freebsd", []upstreamSetting{named("upstream.freebsd", "/freebsd/{name}/", handler.FreeBSDRepositories(u.FreeBSD))}},
++		{"OCI", "oci", []upstreamSetting{single("upstream.oci_default", "/v2/", u.OCIDefault), entries("upstream.oci", "/v2/upstream/{name}/", "oci", u.OCI)}},
++		{"Helm", "helm", []upstreamSetting{entries("upstream.helm", "/helm/{name}/", "helm", u.Helm)}},
++		{"Alpine", "alpine", []upstreamSetting{entries("upstream.apk", "/apk/{name}/", "apk", handler.APKRepositories(u.APK))}},
++		{"Arch Linux", "arch", []upstreamSetting{entries("upstream.arch", "/arch/{name}/", "arch", handler.ArchRepositories(u.Arch))}},
++		{"FreeBSD", "freebsd", []upstreamSetting{entries("upstream.freebsd", "/freebsd/{name}/", "freebsd", handler.FreeBSDRepositories(u.FreeBSD))}},
+ 		{"Terraform", "terraform", []upstreamSetting{named("upstream.terraform", "/terraform/providers/{name}/", handler.TerraformRegistries(u.Terraform))}},
+-		{"Debian", "deb", []upstreamSetting{single("upstream.debian", "/debian/", u.Debian), named("upstream.debian_repositories", "/debian/{name}/", u.DebianRepositories)}},
++		{"Debian", "deb", []upstreamSetting{single("upstream.debian", "/debian/", u.Debian), entries("upstream.debian_repositories", "/debian/{name}/", "debian", u.DebianRepositories)}},
+ 		{"RPM", "rpm", []upstreamSetting{single("upstream.rpm", "/rpm/", u.RPM)}},
+-		{"Generic", "generic", []upstreamSetting{named("upstream.generic", "/generic/{name}/", u.Generic)}},
+-		{"Git", "git", []upstreamSetting{named("upstream.git", "/git/{name}/", git)}},
++		{"Generic", "generic", []upstreamSetting{entries("upstream.generic", "/generic/{name}/", "generic", u.Generic)}},
++		{"Git", "git", []upstreamSetting{entries("upstream.git", "/git/{name}/", "git", git)}},
+ 		{"OSV", "osv", []upstreamSetting{single("upstream.osv", "/osv/v1/", u.OSV)}},
+ 	}
+ 	base := strings.TrimSuffix(baseURL, "/")
+@@ -220,10 +229,14 @@ func (s upstreamSetting) rows(base string) []UpstreamRow {
+ 		if s.named != nil {
+ 			rawURL = s.named[name]
+ 		}
++		setting, label := s.key, name
++		if s.repositories[name].Has(s.repoKey) {
++			setting, label = "upstream.repositories."+name+"."+s.repoKey, ""
++		}
+ 		return UpstreamRow{
+ 			host:    urlHost(rawURL),
+-			Setting: s.key,
+-			Name:    name,
++			Setting: setting,
++			Name:    label,
+ 			// Names are configured unescaped; clients send reserved
+ 			// characters in them path-escaped.
+ 			Path: base + strings.ReplaceAll(s.path, "{name}", url.PathEscape(name)),
+diff --git a/internal/server/upstreams_ui_test.go b/internal/server/upstreams_ui_test.go
+index 99612db..1909cda 100644
+--- a/internal/server/upstreams_ui_test.go
++++ b/internal/server/upstreams_ui_test.go
+@@ -305,7 +305,7 @@ func TestUpstreamsPageListsActiveRepositoryAfterDefaults(t *testing.T) {
+ 		cfg.Upstream.Cargo = "https://index.cargo.invalid"
+ 		cfg.Upstream.CargoDownload = "https://crates.cargo.invalid"
+ 		cfg.Upstream.Repositories = map[string]config.RepositoryUpstreams{
+-			"corp": {"cargo": corp.URL + "/index", "cargo_download": corp.URL + "/crates"},
++			"corp": {URLs: map[string]string{"cargo": corp.URL + "/index", "cargo_download": corp.URL + "/crates"}},
+ 		}
+ 	})
+ 
+@@ -347,11 +347,11 @@ func section(t *testing.T, body, marker string) string {
+ func TestUpstreamEcosystemsListNamedRepositories(t *testing.T) {
+ 	u := config.Default().Upstream
+ 	u.Repositories = map[string]config.RepositoryUpstreams{
+-		"zeta": {"cargo": "https://cargo.zeta.example/index", "cargo_download": "https://crates.zeta.example"},
+-		"corp": {
++		"zeta": {URLs: map[string]string{"cargo": "https://cargo.zeta.example/index", "cargo_download": "https://crates.zeta.example"}},
++		"corp": {URLs: map[string]string{
+ 			"cargo": "https://cargo.corp.example/index", "cargo_download": "https://crates.corp.example",
+ 			"pypi": "https://pypi.corp.example", "pypi_download": "https://files.corp.example",
+-		},
++		}},
+ 	}
+ 	var cargo, pypi []UpstreamRow
+ 	for _, e := range upstreamEcosystems("http://proxy.test", &u) {
+-- 
+2.43.0
+
