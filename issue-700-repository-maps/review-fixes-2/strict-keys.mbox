@@ -1,0 +1,191 @@
+From 2c7c0699acec11ab1263d68af40754bf8bbb8202 Mon Sep 17 00:00:00 2001
+From: Simon Chrzanowski <simonch@gmx.de>
+Date: Tue, 22 Dec 2026 09:55:38 +0000
+Subject: [PATCH] Check repository keys in LoadStrict
+
+LoadStrict checks the keys of upstream.repositories entries by the type
+each is read into: a list for the list keys, GitUpstream for git and a
+URL for the rest. git.offline is applied before the git entries of
+upstream.repositories are compared with upstream.git, so an entry set
+offline there doesn't conflict with one that git.offline sets.
+---
+ internal/config/config.go            | 33 ++++++++++++-------
+ internal/config/inspect.go           |  3 ++
+ internal/config/repositories.go      | 12 +++++++
+ internal/config/repositories_test.go | 47 ++++++++++++++++++++++++++++
+ internal/server/repositories.go      |  6 ++--
+ 5 files changed, 86 insertions(+), 15 deletions(-)
+
+diff --git a/internal/config/config.go b/internal/config/config.go
+index 43c335d..1ef553e 100644
+--- a/internal/config/config.go
++++ b/internal/config/config.go
+@@ -1300,9 +1300,29 @@ func GenericPathAllowed(patterns []string, p string) bool {
+ 	return false
+ }
+ 
++// applyGitOffline sets Offline on every git upstream when git.offline is
++// set, in upstream.git and in upstream.repositories.
++func (c *Config) applyGitOffline() {
++	if !c.Git.Offline {
++		return
++	}
++	for name, git := range c.Upstream.Git {
++		git.Offline = true
++		c.Upstream.Git[name] = git
++	}
++	for _, repo := range c.Upstream.Repositories {
++		if repo.Git != nil {
++			repo.Git.Offline = true
++		}
++	}
++}
++
+ // validateUpstream checks the upstream block, including the one setting in
+ // it that depends on a top-level option.
+ func (c *Config) validateUpstream() error {
++	// Before the git entries of upstream.repositories are compared with
++	// upstream.git, so both sides carry git.offline.
++	c.applyGitOffline()
+ 	if err := c.Upstream.Validate(); err != nil {
+ 		return err
+ 	}
+@@ -2157,18 +2177,7 @@ func (c *Config) validateComponents() error {
+ 	if err := c.Git.Validate(); err != nil {
+ 		return err
+ 	}
+-	if c.Git.Offline {
+-		for name, git := range c.Upstream.Git {
+-			git.Offline = true
+-			c.Upstream.Git[name] = git
+-		}
+-		// So a second Validate finds the entries it added unchanged.
+-		for _, repo := range c.Upstream.Repositories {
+-			if repo.Git != nil {
+-				repo.Git.Offline = true
+-			}
+-		}
+-	}
++	c.applyGitOffline()
+ 
+ 	if err := c.Hex.Signing.Validate(); err != nil {
+ 		return err
+diff --git a/internal/config/inspect.go b/internal/config/inspect.go
+index da86003..f7c9f69 100644
+--- a/internal/config/inspect.go
++++ b/internal/config/inspect.go
+@@ -90,6 +90,9 @@ func (c *keyChecker) fieldType(typ reflect.Type, key, prefix string) (reflect.Ty
+ 	if typ.Kind() == reflect.Map {
+ 		return typ.Elem(), nil
+ 	}
++	if typ == reflect.TypeFor[RepositoryUpstreams]() {
++		return repositoryKeyType(key), nil
++	}
+ 	if typ.Kind() != reflect.Struct {
+ 		return nil, fmt.Errorf("unexpected object at %s", prefix)
+ 	}
+diff --git a/internal/config/repositories.go b/internal/config/repositories.go
+index d78b7cb..6d6601f 100644
+--- a/internal/config/repositories.go
++++ b/internal/config/repositories.go
+@@ -166,6 +166,18 @@ func (r RepositoryUpstreams) ServedAtRepo() bool {
+ 	return slices.ContainsFunc(RepositoryEcosystems, func(eco RepositoryEcosystem) bool { return r.Has(eco.Key) })
+ }
+ 
++// repositoryKeyType returns the type an entry's key is read into, for
++// LoadStrict. validateRepositories rejects unknown keys.
++func repositoryKeyType(key string) reflect.Type {
++	if _, ok := findRepositoryList(key); ok {
++		return reflect.TypeFor[[]string]()
++	}
++	if key == repositoryGitKey {
++		return reflect.TypeFor[GitUpstream]()
++	}
++	return reflect.TypeFor[string]()
++}
++
+ // Has reports whether the entry sets key.
+ func (r RepositoryUpstreams) Has(key string) bool {
+ 	if _, ok := r.URLs[key]; ok {
+diff --git a/internal/config/repositories_test.go b/internal/config/repositories_test.go
+index 4bfeeaf..9b35b0b 100644
+--- a/internal/config/repositories_test.go
++++ b/internal/config/repositories_test.go
+@@ -200,6 +200,15 @@ func TestRepositoriesConflictWithNamedMaps(t *testing.T) {
+ 	if err == nil || !strings.Contains(err.Error(), "upstream.git.github and upstream.repositories.github.git are both set") {
+ 		t.Fatalf("Validate error = %v, want both set for a different offline", err)
+ 	}
++	// git.offline sets both, so they no longer differ.
++	if _, err := loadRepositoriesConfig(t, "config.yaml", `git: {offline: true}
++upstream:
++  git: {github: {url: https://github.com, offline: true}}
++  repositories:
++    github: {git: https://github.com}
++`); err != nil {
++		t.Fatalf("offline in upstream.git under git.offline: %v", err)
++	}
+ }
+ 
+ // Each ecosystem checks the names of its entries by its own rules; the
+@@ -223,3 +232,41 @@ func TestRepositoryNamesFollowTheirEcosystem(t *testing.T) {
+ 		})
+ 	}
+ }
++
++func TestLoadStrictReadsRepositoryKeys(t *testing.T) {
++	for _, tc := range []struct{ name, data, want string }{
++		{"config.yaml", `upstream:
++  repositories:
++    corp:
++      cargo: https://cargo.example.com/index
++      cargo_download: https://cargo.example.com/dl
++    github:
++      generic: https://github.com
++      generic_paths: ["*/*/releases/**"]
++      git: {url: https://github.com, repos: [git-pkgs/*]}
++    gitlab: {git: https://gitlab.com}
++`, ""},
++		{"config.json", `{"upstream": {"repositories": {
++  "corp": {"cargo": "https://cargo.example.com/index", "cargo_download": "https://cargo.example.com/dl"},
++  "github": {"generic": "https://github.com", "generic_paths": ["*/*/releases/**"],
++    "git": {"url": "https://github.com", "repos": ["git-pkgs/*"]}},
++  "gitlab": {"git": "https://gitlab.com"}
++}}}`, ""},
++		{"config.yaml", `upstream:
++  repositories:
++    github: {git: {url: https://github.com, offlne: true}}
++`, `unknown configuration key "upstream.repositories.github.git.offlne", did you mean "offline"?`},
++	} {
++		filename := filepath.Join(t.TempDir(), tc.name)
++		if err := os.WriteFile(filename, []byte(tc.data), 0o600); err != nil {
++			t.Fatal(err)
++		}
++		_, err := LoadStrict(filename)
++		if tc.want == "" && err != nil {
++			t.Errorf("%s: LoadStrict: %v", tc.name, err)
++		}
++		if tc.want != "" && (err == nil || err.Error() != tc.want) {
++			t.Errorf("%s: LoadStrict error = %v, want %q", tc.name, err, tc.want)
++		}
++	}
++}
+diff --git a/internal/server/repositories.go b/internal/server/repositories.go
+index acd7a95..6cbaeac 100644
+--- a/internal/server/repositories.go
++++ b/internal/server/repositories.go
+@@ -13,9 +13,9 @@ import (
+ )
+ 
+ // mountRepositories mounts each named repository of upstream.repositories
+-// that serves an ecosystem there at /repo/{name}/ on r, which is served at baseURL: the server's root, or a
+-// cooldown profile's /cooldown/{profile}/, so a profile's policy applies to
+-// its repositories too.
++// that serves an ecosystem there at /repo/{name}/ on r, which is served at
++// baseURL: the server's root, or a cooldown profile's /cooldown/{profile}/,
++// so a profile's policy applies to its repositories too.
+ func (s *Server) mountRepositories(r chi.Router, proxy *handler.Proxy, baseURL string) {
+ 	for _, name := range slices.Sorted(maps.Keys(s.cfg.Upstream.Repositories)) {
+ 		if !s.cfg.Upstream.Repositories[name].ServedAtRepo() {
+-- 
+2.43.0
+
