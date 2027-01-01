@@ -1,7 +1,5 @@
 Proxy can now route Maven groups to a repository of their own, listen on a Unix socket and take every named upstream under `upstream.repositories`. Package pages show registry metadata, and npm installs through the proxy use less memory.
 
-**Known issue:** a Maven or RPM denylist range with a `v` in its bounds, such as `vers:maven/>=v1.0.0|<v2.0.0`, loads without an error in this release but no longer blocks `1.5.0`. Write the bounds without the `v`. The next release refuses such a range at startup (#1080).
-
 - `upstream.maven_routes` sends Maven groups to a repository in `upstream.maven_repositories`, or denies them, so a build with one mirror URL doesn't ask Maven Central for internal names (#1005).
 - `listen: unix:/path/to/proxy.sock` serves on a Unix socket behind nginx or Caddy, with its permissions in `listen_mode` (#990).
 - `upstream.repositories` entries take `apk`, `arch`, `debian`, `freebsd`, `generic`, `git`, `helm`, `maven` and `oci` too. Paths and cache keys stay the same, and the old maps keep working (#1018). `proxy mirror --repository` and the mirror API mirror PyPI packages from a named repository (#1014), the web UI and cache API keep its files apart from the default upstream's (#991), and `mirror.refresh` leaves them out (#1017).
@@ -16,7 +14,7 @@ Proxy can now route Maven groups to a repository of their own, listen on a Unix 
 
 Before upgrading:
 
-- gem, NuGet, Debian and apk denylist ranges with a `v` in their bounds, and ranges without any bound such as `vers:npm/`, now stop startup as invalid (#1075). Write the bounds without the `v`, and `vers:npm/*` for every version. For Maven and RPM, see the known issue above.
+- gem, NuGet, Debian and apk denylist ranges with a `v` in their bounds, and ranges without any bound such as `vers:npm/`, now stop startup as invalid (#1075). Write the bounds without the `v`, and `vers:npm/*` for every version.
 - PyPI names fold runs of `-`, `_` and `.` to one `-`, so one rule covers every spelling of `zope.interface`. The first start moves existing records to the folded names, which can take a while with a large PyPI cache. Two PyPI keys in `cooldown.package_patterns` or `storage.retention.packages` that are now the same but have different durations stop startup (#1068).
 - Opening a package page in the web UI looks the package up on its public registry, internal names included (#1053).
 - Newly cloned git repositories are readable by the proxy's group, subject to the umask, including ones fetched with `upstream.auth` (#972).
