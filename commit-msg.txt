@@ -1,0 +1,6 @@
+Refuse denylist bounds whose "v" changes their order
+
+vers 0.8.0 keeps the "v" of a bound where the scheme orders v1.0 apart
+from 1.0. A Maven or RPM range such as >=v1.0.0|<v2.0.0 was still
+accepted but no longer blocked 1.5.0. Report it as an invalid entry
+instead, as Go bounds without the "v" already are.
